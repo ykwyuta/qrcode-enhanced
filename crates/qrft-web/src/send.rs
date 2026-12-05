@@ -1,4 +1,4 @@
-//! 送信モード: ファイルを選んで連続 QR コードを全画面表示する。
+//! 送信モード: ファイルを選ぶ、またはテキストを入力して、連続 QR コードを全画面表示する。
 
 use crate::dom::{self, el, on, set_html, set_text, show};
 use crate::platform;
@@ -26,11 +26,17 @@ struct Loaded {
 #[derive(Default)]
 struct State {
     loaded: Option<Loaded>,
+    /// テキスト入力モードか (false ならファイル)
+    text_mode: bool,
+    /// テキスト入力の再構築を遅延させるタイマー
+    text_timer: i32,
     sender: Option<Rc<Sender>>,
     cache: Vec<Option<QrMatrix>>,
     ec: Option<EcLevel>,
     idx: usize,
     playing: bool,
+    /// 自動送りか (false = 手動: 受信側の合図を見て人が「次へ」を押す)
+    auto: bool,
     fps: u32,
     timer: Option<i32>,
     wake: Option<JsValue>,
@@ -42,7 +48,7 @@ struct State {
 }
 
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { fps: 6, ..Default::default() });
+    static ST: RefCell<State> = RefCell::new(State { fps: 2, ..Default::default() });
     static TICK: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
@@ -80,9 +86,46 @@ pub fn init() {
         }
     });
 
+    on("src-file", "click", |_| set_text_mode(false));
+    on("src-text", "click", |_| set_text_mode(true));
+    on("text-input", "input", |_| {
+        update_text_count();
+        // 入力のたびに圧縮し直さないよう少し待ってから再構築
+        let prev = with(|s| s.text_timer);
+        if prev != 0 {
+            dom::window().clear_timeout_with_handle(prev);
+        }
+        let id = dom::set_timeout(350, schedule_rebuild);
+        with(|s| s.text_timer = id);
+    });
+    on("text-clear", "click", |_| {
+        el::<web_sys::HtmlTextAreaElement>("text-input").set_value("");
+        update_text_count();
+        schedule_rebuild();
+    });
+    on("text-paste", "click", |_| {
+        spawn_local(async {
+            match platform::read_clipboard_text().await {
+                Some(t) if !t.is_empty() => {
+                    let ta: web_sys::HtmlTextAreaElement = el("text-input");
+                    let cur = ta.value();
+                    ta.set_value(&if cur.is_empty() { t } else { format!("{cur}{t}") });
+                    update_text_count();
+                    schedule_rebuild();
+                }
+                Some(_) => dom::toast("クリップボードが空です", false),
+                None => dom::toast("クリップボードを読み取れません。長押しで貼り付けてください", true),
+            }
+        });
+    });
+
     for id in ["opt-chunk", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
         on(id, "change", |_| schedule_rebuild());
     }
+    on("opt-advance", "change", |_| {
+        let v = el::<HtmlSelectElement>("opt-advance").value();
+        set_auto(v == "auto");
+    });
     on("opt-fps", "input", |_| {
         let v: HtmlInputElement = el("opt-fps");
         let fps = v.value().parse().unwrap_or(6);
@@ -92,7 +135,10 @@ pub fn init() {
 
     on("send-start", "click", |_| open_player());
     on("player-close", "click", |_| close_player());
-    on("pl-toggle", "click", |_| toggle_play());
+    on("pl-auto", "click", |_| {
+        let a = with(|s| s.auto);
+        set_auto(!a);
+    });
     on("pl-prev", "click", |_| step(-1));
     on("pl-next", "click", |_| step(1));
     on("pl-slower", "click", |_| {
@@ -101,10 +147,16 @@ pub fn init() {
     });
     on("pl-faster", "click", |_| {
         let f = with(|s| s.fps);
-        set_fps((f + 1).min(30));
+        set_fps((f + 1).min(10));
     });
-    // QR をタップで一時停止/再開
-    on("qr-wrap", "click", |_| toggle_play());
+    // QR をタップ: 手動なら次へ、自動なら一時停止/再開
+    on("qr-wrap", "click", |_| {
+        if with(|s| s.auto) {
+            toggle_play();
+        } else {
+            step(1);
+        }
+    });
 
     dom::on_target(&dom::window(), "keydown", |e: Event| {
         if !with(|s| s.player_open) {
@@ -112,10 +164,10 @@ pub fn init() {
         }
         let k: KeyboardEvent = e.unchecked_into();
         match k.key().as_str() {
-            " " => toggle_play(),
-            "ArrowLeft" => step(-1),
-            "ArrowRight" => step(1),
-            "ArrowUp" | "+" => set_fps((with(|s| s.fps) + 1).min(30)),
+            " " if with(|s| s.auto) => toggle_play(),
+            " " | "Enter" | "ArrowRight" | "PageDown" => step(1),
+            "ArrowLeft" | "PageUp" | "Backspace" => step(-1),
+            "ArrowUp" | "+" => set_fps((with(|s| s.fps) + 1).min(10)),
             "ArrowDown" | "-" => set_fps(with(|s| s.fps).saturating_sub(1).max(1)),
             "Escape" => close_player(),
             _ => return,
@@ -186,12 +238,57 @@ async fn load_file(file: web_sys::File) {
     rebuild().await;
 }
 
+fn set_text_mode(on: bool) {
+    with(|s| s.text_mode = on);
+    let _ = el::<HtmlElement>("src-file").class_list().toggle_with_force("on", !on);
+    let _ = el::<HtmlElement>("src-text").class_list().toggle_with_force("on", on);
+    show("src-text-card", on);
+    show("src-file-card", !on);
+    if on {
+        let ta: HtmlElement = el("text-input");
+        let _ = ta.focus();
+    }
+    schedule_rebuild();
+}
+
+fn text_value() -> String {
+    el::<web_sys::HtmlTextAreaElement>("text-input").value()
+}
+
+fn update_text_count() {
+    let t = text_value();
+    set_text("text-count", &format!("{} 文字 · {}", t.chars().count(), human_size(t.len() as u64)));
+}
+
+/// 現在の送信元 (ファイル または 入力テキスト) を (名前, MIME, データ) で返す。
+fn current_source() -> Option<(String, String, Vec<u8>)> {
+    if with(|s| s.text_mode) {
+        let t = text_value();
+        if t.is_empty() {
+            return None;
+        }
+        let d = js_sys::Date::new_0();
+        let stamp = format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            d.get_full_year(),
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds()
+        );
+        Some((mime::message_file_name(&stamp), mime::MESSAGE_MIME.to_string(), t.into_bytes()))
+    } else {
+        with(|s| s.loaded.as_ref().map(|l| (l.name.clone(), l.mime.clone(), l.data.clone())))
+    }
+}
+
 fn is_shrinkable(mime: &str) -> bool {
     matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
 }
 
 fn update_shrink_row() {
-    let is_img = with(|s| s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
+    let is_img = with(|s| !s.text_mode && s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
     let shrink: HtmlInputElement = el("opt-shrink");
     let row: HtmlElement = el("opt-shrink");
     row.parent_element().unwrap().unchecked_into::<HtmlElement>().set_hidden(!is_img);
@@ -217,12 +314,17 @@ async fn rebuild() {
         s.generation += 1;
         s.generation
     });
-    let Some((name, mime_s, data)) =
-        with(|s| s.loaded.as_ref().map(|l| (l.name.clone(), l.mime.clone(), l.data.clone())))
-    else {
+    let start_btn: web_sys::HtmlButtonElement = el("send-start");
+    let Some((name, mime_s, data)) = current_source() else {
+        // 送るものが無い (テキスト未入力など)
+        with(|s| {
+            s.sender = None;
+            s.cache.clear();
+        });
+        start_btn.set_disabled(true);
+        show("send-summary", false);
         return;
     };
-    let start_btn: web_sys::HtmlButtonElement = el("send-start");
     start_btn.set_disabled(true);
     set_text("send-summary", "QR コードを準備しています…");
     show("send-summary", true);
@@ -266,9 +368,9 @@ async fn rebuild() {
     }
 
     let frames = sender.len();
-    let ver = qr::version_for(chunk + qrft_core::frame::FRAME_OVERHEAD, ec)
-        .map(|v| format!("バージョン {v}"))
-        .unwrap_or_else(|| "容量超過".into());
+    // 実際に最も大きいフレームでバージョンを見積もる (短いテキストなら小さな QR になる)
+    let max_frame = sender.frames().iter().map(Vec::len).max().unwrap_or(0);
+    let ver = qr::version_for(max_frame, ec).map(|v| format!("バージョン {v}")).unwrap_or_else(|| "容量超過".into());
     let packed = sender.header.packed_size;
     let compress_note = if sender.header.is_deflated() {
         format!("圧縮後 <b>{}</b>", human_size(packed))
@@ -287,15 +389,17 @@ async fn rebuild() {
 }
 
 fn render_summary() {
-    let (base, frames, fps) =
-        with(|s| (s.summary_base.clone(), s.sender.as_ref().map(|x| x.len()).unwrap_or(0), s.fps.max(1)));
+    let (base, frames, fps, auto) =
+        with(|s| (s.summary_base.clone(), s.sender.as_ref().map(|x| x.len()).unwrap_or(0), s.fps.max(1), s.auto));
     if frames == 0 {
         return;
     }
-    set_html(
-        "send-summary",
-        &format!("{base}<br>1 周 約 <b>{:.0}</b> 秒 ({fps} 枚/秒)", (frames as f64 / fps as f64).ceil()),
-    );
+    let how = if auto {
+        format!("自動送り: 1 周 約 <b>{:.0}</b> 秒 ({fps} 枚/秒)", (frames as f64 / fps as f64).ceil())
+    } else {
+        "手動送り: 受信側に「✅ 受信」と出たら「次へ」を押します".to_string()
+    };
+    set_html("send-summary", &format!("{base}<br>{how}"));
 }
 
 fn open_player() {
@@ -317,7 +421,18 @@ fn open_player() {
     // 全画面化でサイズが変わってから描画
     draw();
     dom::set_timeout(250, draw);
-    play(true);
+    let auto = with(|s| s.auto);
+    play(auto);
+}
+
+/// 手動送り / 自動送りの切り替え。
+fn set_auto(on: bool) {
+    with(|s| s.auto = on);
+    el::<HtmlSelectElement>("opt-advance").set_value(if on { "auto" } else { "manual" });
+    show("opt-fps-row", on);
+    let open = with(|s| s.player_open);
+    play(on && open);
+    render_summary();
 }
 
 pub fn close_player() {
@@ -350,8 +465,7 @@ fn play(on: bool) {
         });
         with(|s| s.timer = id);
     }
-    set_text("pl-toggle", if on { "⏸" } else { "▶" });
-    update_fps_label();
+    update_player_ui();
 }
 
 fn toggle_play() {
@@ -360,7 +474,11 @@ fn toggle_play() {
 }
 
 fn step(d: i32) {
-    play(false);
+    // 自動送り中なら間隔をリセット (押した直後に勝手に進まないように)
+    let playing = with(|s| s.playing);
+    if playing {
+        play(true);
+    }
     let len = with(|s| s.sender.as_ref().map(|x| x.len()).unwrap_or(0)) as i32;
     if len == 0 {
         return;
@@ -375,21 +493,43 @@ fn set_fps(fps: u32) {
         s.playing
     });
     let input: HtmlInputElement = el("opt-fps");
-    input.set_value(&fps.min(20).to_string());
+    input.set_value(&fps.min(10).to_string());
     set_text("opt-fps-out", &fps.to_string());
     if playing {
         play(true);
     }
-    update_fps_label();
+    update_player_ui();
     render_summary();
 }
 
-fn update_fps_label() {
-    let (fps, playing) = with(|s| (s.fps, s.playing));
-    set_text(
-        "player-fps",
-        &format!("{fps} 枚/秒{} — QR をタップで一時停止 / ＋－で速度変更", if playing { "" } else { " (一時停止中)" }),
-    );
+/// プレーヤーのボタン・案内文を状態に合わせて更新する。
+fn update_player_ui() {
+    let (fps, playing, auto, idx, len) =
+        with(|s| (s.fps, s.playing, s.auto, s.idx, s.sender.as_ref().map(|x| x.len()).unwrap_or(0)));
+    let btn: HtmlElement = el("pl-auto");
+    btn.set_text_content(Some(match (auto, playing) {
+        (false, _) => "⏯ 自動送り: OFF",
+        (true, true) => "⏸ 自動送り: ON",
+        (true, false) => "▶ 自動送り: 一時停止中",
+    }));
+    let _ = btn.class_list().toggle_with_force("on", auto);
+    show("pl-speed", auto);
+    set_text("player-fps", &format!("{fps} 枚/秒"));
+
+    let last = len > 0 && idx + 1 == len;
+    set_text("pl-next", if last { "最初に戻る ↺" } else { "次へ ▶" });
+    let hint = if auto {
+        if playing {
+            "自動で切り替え中 — QR をタップで一時停止"
+        } else {
+            "一時停止中 — QR をタップで再開"
+        }
+    } else if last {
+        "最後のコードです。受信側で完了を確認してください"
+    } else {
+        "受信側に ✅ が出たら「次へ」(QR タップでも可)"
+    };
+    set_text("player-hint", hint);
 }
 
 /// 現在のフレームをキャンバスに描画する。
@@ -439,8 +579,9 @@ fn draw() {
     }
 
     let len = sender.len();
-    let label = if idx == 0 { format!("情報 / {}", len - 1) } else { format!("{idx} / {}", len - 1) };
+    let label = if idx == 0 { format!("#0 (情報) / {}", len - 1) } else { format!("#{idx} / {}", len - 1) };
     set_text("player-index", &label);
+    update_player_ui();
     let bar: HtmlElement = el("player-bar");
     let _ = bar.style().set_property("width", &format!("{:.1}%", (idx + 1) as f64 * 100.0 / len as f64));
 }
