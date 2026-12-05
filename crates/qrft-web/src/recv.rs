@@ -1,0 +1,494 @@
+//! 受信モード: スマートフォンのカメラで連続 QR を読み取り、ファイルを復元する。
+
+use crate::dom::{self, el, on, set_html, set_text, show};
+use crate::platform;
+use js_sys::{Object, Reflect};
+use qrft_core::{PushOutcome, Receiver, human_size, mime, qr};
+use std::cell::RefCell;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    CanvasRenderingContext2d, HtmlButtonElement, HtmlCanvasElement, HtmlElement, HtmlImageElement, HtmlVideoElement,
+    MediaStream, MediaStreamTrack,
+};
+
+/// 解析に使う正方形領域の最大辺 (px)。大きいほど細かい QR を読めるが遅くなる。
+const ANALYZE_MAX: u32 = 1000;
+
+#[derive(Default)]
+struct State {
+    receiver: Receiver,
+    stream: Option<MediaStream>,
+    scanning: bool,
+    starting: bool,
+    user_facing: bool,
+    torch: bool,
+    wake: Option<JsValue>,
+    result_url: Option<String>,
+    result_file: Option<web_sys::File>,
+    // 統計
+    stat_t0: f64,
+    stat_frames: u32,
+    stat_decode_ms: f64,
+    last_other_toast: f64,
+    flash_timer: i32,
+}
+
+thread_local! {
+    static ST: RefCell<State> = RefCell::new(State::default());
+    static RAF: RefCell<Option<Closure<dyn FnMut(f64)>>> = const { RefCell::new(None) };
+    static CTX: RefCell<Option<CanvasRenderingContext2d>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    ST.with(|s| f(&mut s.borrow_mut()))
+}
+
+pub fn init() {
+    RAF.with(|r| *r.borrow_mut() = Some(Closure::<dyn FnMut(f64)>::new(|_t: f64| scan_tick())));
+
+    // 解析用キャンバス (頻繁な読み出し向けに最適化)
+    let canvas: HtmlCanvasElement = el("work-canvas");
+    let opts = Object::new();
+    let _ = Reflect::set(&opts, &"willReadFrequently".into(), &JsValue::TRUE);
+    let ctx = canvas
+        .get_context_with_context_options("2d", &opts)
+        .ok()
+        .flatten()
+        .map(|c| c.unchecked_into::<CanvasRenderingContext2d>());
+    CTX.with(|c| *c.borrow_mut() = ctx);
+
+    on("cam-start", "click", |_| spawn_local(start_camera()));
+    on("cam-stop", "click", |_| stop_camera());
+    on("cam-switch", "click", |_| {
+        with(|s| s.user_facing = !s.user_facing);
+        stop_camera();
+        spawn_local(start_camera());
+    });
+    on("torch-btn", "click", |_| toggle_torch());
+    on("recv-reset", "click", |_| {
+        reset();
+        dom::toast("受信状態をリセットしました", false);
+    });
+    on("again-btn", "click", |_| {
+        reset();
+        spawn_local(start_camera());
+    });
+    on("save-btn", "click", |_| save());
+    on("share-btn", "click", |_| share());
+
+    update_status("カメラを起動してください", None);
+}
+
+fn reset() {
+    with(|s| {
+        s.receiver.reset();
+        if let Some(u) = s.result_url.take() {
+            let _ = web_sys::Url::revoke_object_url(&u);
+        }
+        s.result_file = None;
+    });
+    show("result", false);
+    show("scanner", true);
+    show("preview-img", false);
+    show("preview-text", false);
+    update_progress();
+    update_status(
+        if with(|s| s.scanning) {
+            "QR コードを枠に入れてください"
+        } else {
+            "カメラを起動してください"
+        },
+        None,
+    );
+}
+
+async fn start_camera() {
+    if with(|s| s.scanning || s.starting) {
+        return;
+    }
+    with(|s| s.starting = true);
+    update_status("カメラを起動しています…", None);
+
+    let result = open_stream().await;
+    with(|s| s.starting = false);
+    let stream = match result {
+        Ok(s) => s,
+        Err(msg) => {
+            update_status("カメラを起動できません", Some("err"));
+            dom::toast(&msg, true);
+            return;
+        }
+    };
+
+    let video: HtmlVideoElement = el("video");
+    video.set_src_object(Some(&stream));
+    let _ = video.set_attribute("playsinline", "");
+    if let Ok(p) = video.play() {
+        let _ = JsFuture::from(p).await;
+    }
+
+    // 連続オートフォーカスを要求 (対応端末のみ)
+    if let Some(track) = video_track(&stream) {
+        let adv = Object::new();
+        let _ = Reflect::set(&adv, &"focusMode".into(), &"continuous".into());
+        let c = Object::new();
+        let _ = Reflect::set(&c, &"advanced".into(), &js_sys::Array::of1(&adv));
+        if let Ok(p) = platform::call(&track, "applyConstraints", &[c.into()])
+            && let Ok(p) = p.dyn_into::<js_sys::Promise>()
+        {
+            let _ = JsFuture::from(p).await;
+        }
+        let caps = platform::call(&track, "getCapabilities", &[]).ok();
+        let has_torch = caps.as_ref().and_then(|c| platform::get_prop(c, "torch")).is_some_and(|v| v.is_truthy());
+        show("torch-btn", has_torch);
+    }
+
+    with(|s| {
+        s.stream = Some(stream);
+        s.scanning = true;
+        s.torch = false;
+        s.stat_t0 = dom::now_ms();
+        s.stat_frames = 0;
+    });
+    el::<HtmlElement>("torch-btn").class_list().remove_1("on").ok();
+    show("cam-placeholder", false);
+    show("cam-stop", true);
+    show("cam-switch", true);
+    spawn_local(async {
+        let w = platform::request_wake_lock().await;
+        with(|s| s.wake = w);
+    });
+    let waiting = with(|s| s.receiver.total() == 0);
+    update_status(if waiting { "QR コードを枠に入れてください" } else { "続きを読み取っています" }, None);
+    request_frame();
+}
+
+async fn open_stream() -> Result<MediaStream, String> {
+    let nav = dom::window().navigator();
+    let devices = nav
+        .media_devices()
+        .map_err(|_| "このブラウザはカメラに対応していません (HTTPS で開いているか確認してください)".to_string())?;
+    let user = with(|s| s.user_facing);
+
+    let ideal = |v: JsValue| {
+        let o = Object::new();
+        let _ = Reflect::set(&o, &"ideal".into(), &v);
+        o
+    };
+    let video = Object::new();
+    let _ = Reflect::set(&video, &"facingMode".into(), &ideal(if user { "user" } else { "environment" }.into()));
+    let _ = Reflect::set(&video, &"width".into(), &ideal(1920.into()));
+    let _ = Reflect::set(&video, &"height".into(), &ideal(1080.into()));
+    let _ = Reflect::set(&video, &"frameRate".into(), &ideal(30.into()));
+    let constraints = web_sys::MediaStreamConstraints::new();
+    constraints.set_video(&video);
+    constraints.set_audio(&JsValue::FALSE);
+
+    let p = devices.get_user_media_with_constraints(&constraints).map_err(|e| platform::err_text(&e))?;
+    match JsFuture::from(p).await {
+        Ok(s) => Ok(s.unchecked_into()),
+        Err(e) => {
+            let t = platform::err_text(&e);
+            Err(if t.starts_with("NotAllowedError") {
+                "カメラの使用が許可されていません。ブラウザの設定でカメラを許可してください。".into()
+            } else if t.starts_with("NotFoundError") {
+                "カメラが見つかりません".into()
+            } else {
+                format!("カメラを起動できません: {t}")
+            })
+        }
+    }
+}
+
+fn video_track(stream: &MediaStream) -> Option<MediaStreamTrack> {
+    stream.get_video_tracks().get(0).dyn_into::<MediaStreamTrack>().ok()
+}
+
+pub fn stop_camera() {
+    let (stream, wake) = with(|s| {
+        s.scanning = false;
+        (s.stream.take(), s.wake.take())
+    });
+    if let Some(stream) = stream {
+        let tracks = stream.get_tracks();
+        for t in tracks.iter() {
+            if let Ok(t) = t.dyn_into::<MediaStreamTrack>() {
+                t.stop();
+            }
+        }
+        let video: HtmlVideoElement = el("video");
+        video.set_src_object(None);
+    }
+    platform::release_wake_lock(wake);
+    show("cam-placeholder", true);
+    show("cam-stop", false);
+    show("cam-switch", false);
+    show("torch-btn", false);
+    if !with(|s| s.receiver.is_complete()) {
+        update_status("停止中 (受信済みの分は保持されています)", None);
+    }
+}
+
+fn toggle_torch() {
+    let Some(track) = with(|s| s.stream.as_ref().and_then(video_track)) else { return };
+    let on = with(|s| {
+        s.torch = !s.torch;
+        s.torch
+    });
+    let adv = Object::new();
+    let _ = Reflect::set(&adv, &"torch".into(), &JsValue::from_bool(on));
+    let c = Object::new();
+    let _ = Reflect::set(&c, &"advanced".into(), &js_sys::Array::of1(&adv));
+    let _ = platform::call(&track, "applyConstraints", &[c.into()]);
+    let _ = el::<HtmlElement>("torch-btn").class_list().toggle_with_force("on", on);
+}
+
+fn request_frame() {
+    RAF.with(|r| {
+        if let Some(cb) = r.borrow().as_ref() {
+            let _ = dom::window().request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+    });
+}
+
+/// 1 フレーム分の解析。
+fn scan_tick() {
+    if !with(|s| s.scanning) {
+        return;
+    }
+    let video: HtmlVideoElement = el("video");
+    let (vw, vh) = (video.video_width(), video.video_height());
+    if video.ready_state() >= 2 && vw > 0 && vh > 0 {
+        // 中央の正方形 (画面上の枠と一致) を切り出して解析
+        let side = vw.min(vh);
+        let t = side.min(ANALYZE_MAX);
+        let sx = (vw - side) / 2;
+        let sy = (vh - side) / 2;
+        let t0 = dom::now_ms();
+        let luma = CTX.with(|c| {
+            let c = c.borrow();
+            let ctx = c.as_ref()?;
+            let canvas = ctx.canvas()?;
+            if canvas.width() != t {
+                canvas.set_width(t);
+                canvas.set_height(t);
+            }
+            ctx.draw_image_with_html_video_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &video,
+                sx as f64,
+                sy as f64,
+                side as f64,
+                side as f64,
+                0.0,
+                0.0,
+                t as f64,
+                t as f64,
+            )
+            .ok()?;
+            let img = ctx.get_image_data(0.0, 0.0, t as f64, t as f64).ok()?;
+            let rgba = img.data();
+            Some(qr::rgba_to_luma_scaled(t as usize, t as usize, &rgba, t as usize))
+        });
+        if let Some((w, h, luma)) = luma {
+            let codes = qr::decode_luma(w, h, &luma);
+            let dt = dom::now_ms() - t0;
+            with(|s| {
+                s.stat_frames += 1;
+                s.stat_decode_ms = s.stat_decode_ms * 0.9 + dt * 0.1;
+            });
+            for bytes in codes {
+                handle(&bytes);
+                if !with(|s| s.scanning) {
+                    return;
+                }
+            }
+            update_stats();
+        }
+    }
+    request_frame();
+}
+
+fn handle(bytes: &[u8]) {
+    let result = with(|s| s.receiver.push(bytes));
+    match result {
+        Ok(PushOutcome::Started { .. }) => {
+            platform::vibrate(&[40]);
+            flash("hit");
+            update_progress();
+            update_status("受信中…", None);
+        }
+        Ok(PushOutcome::Accepted { .. }) => {
+            flash("hit");
+            update_progress();
+            update_status("受信中…", None);
+        }
+        Ok(PushOutcome::Completed) => {
+            platform::vibrate(&[60, 60, 120]);
+            update_progress();
+            complete();
+        }
+        Ok(PushOutcome::OutOfOrder { expected, got }) => {
+            flash("miss");
+            let msg = if expected == 0 {
+                format!("先頭 (情報) の QR を待っています… (#{got} を検出)")
+            } else {
+                format!("#{expected} を待っています… (#{got} を検出)")
+            };
+            update_status(&msg, Some("warn"));
+        }
+        Ok(PushOutcome::Duplicate { .. }) | Ok(PushOutcome::AlreadyComplete) => {}
+        Ok(PushOutcome::OtherSession) => {
+            let now = dom::now_ms();
+            let show_it = with(|s| {
+                let ok = now - s.last_other_toast > 4000.0;
+                if ok {
+                    s.last_other_toast = now;
+                }
+                ok
+            });
+            if show_it {
+                dom::toast("別のファイルの QR です。切り替えるには「やり直す」を押してください", false);
+            }
+        }
+        Err(qrft_core::ReceiverError::Frame(qrft_core::FrameError::BadMagic)) => {
+            update_status("このアプリの QR コードではありません", Some("warn"));
+        }
+        Err(qrft_core::ReceiverError::Frame(_)) => {
+            // 読み取り誤り (CRC 不一致など) は次のフレームで回復するので静かに無視
+            flash("miss");
+        }
+        Err(e) => {
+            dom::toast(&format!("受信に失敗しました: {e}。最初からやり直します"), true);
+            update_progress();
+        }
+    }
+}
+
+fn flash(kind: &'static str) {
+    let g: HtmlElement = el("guide");
+    let cl = g.class_list();
+    let _ = cl.remove_2("hit", "miss");
+    let _ = cl.add_1(kind);
+    let prev = with(|s| s.flash_timer);
+    if prev != 0 {
+        dom::window().clear_timeout_with_handle(prev);
+    }
+    let id = dom::set_timeout(250, || {
+        let g: HtmlElement = el("guide");
+        let _ = g.class_list().remove_2("hit", "miss");
+    });
+    with(|s| s.flash_timer = id);
+}
+
+fn update_status(text: &str, kind: Option<&str>) {
+    let e: HtmlElement = el("recv-status");
+    e.set_text_content(Some(text));
+    let color = match kind {
+        Some("err") => "var(--err)",
+        Some("warn") => "var(--warn)",
+        _ => "",
+    };
+    let _ = e.style().set_property("color", color);
+}
+
+fn update_progress() {
+    let (received, total, name) = with(|s| {
+        (
+            s.receiver.received(),
+            s.receiver.total(),
+            s.receiver.header().map(|h| format!("{} ({})", h.name, human_size(h.original_size))),
+        )
+    });
+    let bar: HtmlElement = el("recv-bar");
+    let pct = if total == 0 { 0.0 } else { received as f64 * 100.0 / total as f64 };
+    let _ = bar.style().set_property("width", &format!("{pct:.1}%"));
+    set_text("recv-count", &if total == 0 { String::new() } else { format!("{received} / {total}") });
+    set_text("recv-file", &name.unwrap_or_default());
+}
+
+fn update_stats() {
+    let now = dom::now_ms();
+    let (fps, ms) = with(|s| {
+        let el = (now - s.stat_t0).max(1.0);
+        let fps = s.stat_frames as f64 * 1000.0 / el;
+        if el > 3000.0 {
+            s.stat_t0 = now;
+            s.stat_frames = 0;
+        }
+        (fps, s.stat_decode_ms)
+    });
+    set_text("recv-fps", &format!("解析 {fps:.0} fps · {ms:.0} ms"));
+}
+
+fn complete() {
+    stop_camera();
+    let Some(file) = with(|s| s.receiver.file().cloned()) else { return };
+    update_status("受信完了 — SHA-256 検証済み", None);
+    show("scanner", false);
+
+    let blob_file = platform::make_file(&file.data, &file.name, &file.mime).ok();
+    let url = blob_file.as_ref().and_then(|f| web_sys::Url::create_object_url_with_blob(f).ok());
+
+    set_html(
+        "result-meta",
+        &format!(
+            "<b>{}</b><br>{} · {} · SHA-256 検証済み",
+            dom::escape_html(&file.name),
+            human_size(file.data.len() as u64),
+            dom::escape_html(&file.mime)
+        ),
+    );
+
+    let img: HtmlImageElement = el("preview-img");
+    if mime::is_previewable_image(&file.mime) {
+        if let Some(u) = &url {
+            img.set_src(u);
+            img.set_hidden(false);
+        }
+    } else {
+        img.set_hidden(true);
+    }
+    if mime::is_text(&file.mime) {
+        let text = String::from_utf8_lossy(&file.data[..file.data.len().min(20_000)]).into_owned();
+        set_text("preview-text", &text);
+        show("preview-text", true);
+    } else {
+        show("preview-text", false);
+    }
+
+    let can_share = blob_file.as_ref().is_some_and(platform::can_share_file);
+    show("share-btn", can_share);
+    let save: HtmlButtonElement = el("save-btn");
+    save.set_text_content(Some(if mime::is_previewable_image(&file.mime) && can_share {
+        "💾 ファイルとして保存"
+    } else {
+        "💾 保存する"
+    }));
+
+    with(|s| {
+        s.result_url = url;
+        s.result_file = blob_file;
+    });
+    show("result", true);
+    el::<HtmlElement>("result").scroll_into_view();
+}
+
+fn save() {
+    let (url, name) = with(|s| (s.result_url.clone(), s.receiver.file().map(|f| f.name.clone())));
+    if let (Some(url), Some(name)) = (url, name) {
+        platform::download_url(&url, &name);
+    }
+}
+
+fn share() {
+    let Some((file, name)) = with(|s| s.result_file.clone().zip(s.receiver.file().map(|f| f.name.clone()))) else {
+        return;
+    };
+    spawn_local(async move {
+        if let Err(e) = platform::share_file(&file, &name).await {
+            dom::toast(&format!("共有できませんでした: {e}"), true);
+        }
+    });
+}

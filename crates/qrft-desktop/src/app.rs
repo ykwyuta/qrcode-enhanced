@@ -1,0 +1,697 @@
+//! デスクトップ (Windows) アプリの UI。送信 (QR 表示) と受信 (カメラ読み取り) の 2 モード。
+
+use crate::camera::{CamMsg, CameraWorker, list_cameras};
+use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use nokhwa::utils::CameraIndex;
+use qrft_core::qr::{self, EcLevel, QrMatrix};
+use qrft_core::{
+    CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, PushOutcome, ReceivedFile, Receiver, ReceiverError, Sender, SenderOptions,
+    human_size, image_opt, mime,
+};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Send,
+    Recv,
+}
+
+struct Loaded {
+    name: String,
+    mime: String,
+    data: Vec<u8>,
+}
+
+struct Shown {
+    file: ReceivedFile,
+    image: Option<TextureHandle>,
+    text: Option<String>,
+    saved_to: Option<PathBuf>,
+}
+
+pub struct App {
+    mode: Mode,
+    message: Option<(String, bool, Instant)>,
+
+    // ---- 送信 ----
+    loaded: Option<Loaded>,
+    chunk: usize,
+    ec: EcLevel,
+    fps: f32,
+    shrink: bool,
+    shrink_side: u32,
+    sender: Option<Sender>,
+    summary: String,
+    matrices: Vec<Option<QrMatrix>>,
+    idx: usize,
+    shown_idx: Option<usize>,
+    playing: bool,
+    last_switch: Instant,
+    qr_tex: Option<TextureHandle>,
+    fullscreen: bool,
+
+    // ---- 受信 ----
+    cameras: Vec<(CameraIndex, String)>,
+    cam_sel: usize,
+    worker: Option<CameraWorker>,
+    cam_desc: String,
+    preview: Option<TextureHandle>,
+    receiver: Receiver,
+    status: (String, Color32),
+    decode_ms: f32,
+    flash: Option<(Color32, Instant)>,
+    result: Option<Shown>,
+}
+
+impl App {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        App {
+            mode: Mode::Send,
+            message: None,
+            loaded: None,
+            chunk: DEFAULT_CHUNK_SIZE,
+            ec: EcLevel::L,
+            fps: 6.0,
+            shrink: false,
+            shrink_side: 1280,
+            sender: None,
+            summary: String::new(),
+            matrices: Vec::new(),
+            idx: 0,
+            shown_idx: None,
+            playing: false,
+            last_switch: Instant::now(),
+            qr_tex: None,
+            fullscreen: false,
+            cameras: Vec::new(),
+            cam_sel: 0,
+            worker: None,
+            cam_desc: String::new(),
+            preview: None,
+            receiver: Receiver::new(),
+            status: ("カメラを開始してください".into(), Color32::GRAY),
+            decode_ms: 0.0,
+            flash: None,
+            result: None,
+        }
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, err: bool) {
+        self.message = Some((msg.into(), err, Instant::now()));
+    }
+
+    // =========================== 送信 ===========================
+
+    fn load_path(&mut self, path: PathBuf) {
+        match std::fs::read(&path) {
+            Ok(data) => {
+                let name =
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.bin".into());
+                self.load_bytes(name, data);
+            }
+            Err(e) => self.notify(format!("ファイルを読み込めません: {e}"), true),
+        }
+    }
+
+    fn load_bytes(&mut self, name: String, data: Vec<u8>) {
+        let m = mime::guess_mime(&name).to_string();
+        if is_shrinkable(&m) && data.len() > 1024 * 1024 {
+            self.shrink = true;
+        }
+        self.loaded = Some(Loaded { name, mime: m, data });
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let Some(l) = &self.loaded else { return };
+        let mut note = String::new();
+        let shrunk = if self.shrink && is_shrinkable(&l.mime) {
+            let s = image_opt::shrink_image(&l.name, &l.data, self.shrink_side, 82);
+            note = match &s {
+                Some(s) => format!(
+                    "画像を縮小: {}×{} / {} → {}\n",
+                    s.width,
+                    s.height,
+                    human_size(l.data.len() as u64),
+                    human_size(s.data.len() as u64)
+                ),
+                None => "画像は縮小しても小さくならないため元のまま送ります\n".into(),
+            };
+            s
+        } else {
+            None
+        };
+        let (name, m, data) = match &shrunk {
+            Some(s) => (s.name.as_str(), s.mime.as_str(), s.data.as_slice()),
+            None => (l.name.as_str(), l.mime.as_str(), l.data.as_slice()),
+        };
+        let nonce = Instant::now().elapsed().subsec_nanos()
+            ^ std::process::id().rotate_left(16)
+            ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let sender = Sender::new(name, m, data, &SenderOptions { chunk_size: self.chunk, compress: true, nonce });
+        let ver = qr::version_for(self.chunk + qrft_core::frame::FRAME_OVERHEAD, self.ec)
+            .map(|v| format!("バージョン {v}"))
+            .unwrap_or_else(|| "容量超過".into());
+        let packed = if sender.header.is_deflated() {
+            format!("圧縮後 {}", human_size(sender.header.packed_size))
+        } else {
+            format!("{} (圧縮効果なし)", human_size(sender.header.packed_size))
+        };
+        self.summary = format!("{note}{packed} → QR {} 枚 ({ver})", sender.len());
+        self.matrices = vec![None; sender.len()];
+        self.sender = Some(sender);
+        self.idx = 0;
+        self.shown_idx = None;
+    }
+
+    fn matrix(&mut self, idx: usize) -> Option<QrMatrix> {
+        let sender = self.sender.as_ref()?;
+        if self.matrices[idx].is_none() {
+            match qr::encode(sender.frame(idx), self.ec) {
+                Ok(m) => self.matrices[idx] = Some(m),
+                Err(e) => {
+                    self.playing = false;
+                    self.notify(format!("QR を生成できません: {e}"), true);
+                    return None;
+                }
+            }
+        }
+        self.matrices[idx].clone()
+    }
+
+    fn update_qr_texture(&mut self, ctx: &egui::Context) {
+        if self.shown_idx == Some(self.idx) && self.qr_tex.is_some() {
+            return;
+        }
+        let Some(m) = self.matrix(self.idx) else { return };
+        let (n, rgba) = m.render_rgba(1, 4);
+        let img = ColorImage::from_rgba_unmultiplied([n, n], &rgba);
+        match &mut self.qr_tex {
+            Some(t) => t.set(img, TextureOptions::NEAREST),
+            None => self.qr_tex = Some(ctx.load_texture("qr", img, TextureOptions::NEAREST)),
+        }
+        self.shown_idx = Some(self.idx);
+    }
+
+    fn send_side(&mut self, ui: &mut egui::Ui) {
+        ui.heading("送信 (QR 表示)");
+        ui.add_space(4.0);
+        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new("📁 ファイルを選択…")).clicked()
+            && let Some(p) = rfd::FileDialog::new().set_title("送信するファイル").pick_file()
+        {
+            self.load_path(p);
+        }
+        ui.label(RichText::new("またはウィンドウにドラッグ＆ドロップ").small().weak());
+        ui.add_space(6.0);
+
+        if let Some(l) = &self.loaded {
+            ui.group(|ui| {
+                ui.label(RichText::new(&l.name).strong());
+                ui.label(format!("{} · {}", human_size(l.data.len() as u64), l.mime));
+            });
+        }
+        ui.separator();
+
+        let mut changed = false;
+        ui.label("QR の大きさ (1 枚あたりのデータ量)");
+        egui::ComboBox::from_id_salt("chunk")
+            .width(ui.available_width())
+            .selected_text(format!("{} B/枚", self.chunk))
+            .show_ui(ui, |ui| {
+                for (size, label) in CHUNK_PRESETS {
+                    changed |= ui.selectable_value(&mut self.chunk, *size, format!("{label} — {size} B/枚")).changed();
+                }
+            });
+        ui.label("誤り訂正レベル");
+        ui.horizontal(|ui| {
+            for (lv, label) in [(EcLevel::L, "L"), (EcLevel::M, "M"), (EcLevel::Q, "Q")] {
+                changed |= ui.selectable_value(&mut self.ec, lv, label).changed();
+            }
+        });
+        ui.label("表示速度 (枚/秒)");
+        ui.add(egui::Slider::new(&mut self.fps, 1.0..=20.0).step_by(1.0));
+
+        let is_img = self.loaded.as_ref().is_some_and(|l| is_shrinkable(&l.mime));
+        if is_img {
+            changed |= ui.checkbox(&mut self.shrink, "画像を縮小して送る (JPEG)").changed();
+            if self.shrink {
+                egui::ComboBox::from_id_salt("shrink").selected_text(format!("長辺 {} px", self.shrink_side)).show_ui(
+                    ui,
+                    |ui| {
+                        for s in [800u32, 1280, 1920, 2560] {
+                            changed |= ui.selectable_value(&mut self.shrink_side, s, format!("長辺 {s} px")).changed();
+                        }
+                    },
+                );
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+
+        if let Some(s) = &self.sender {
+            ui.separator();
+            ui.label(&self.summary);
+            ui.label(format!("1 周 約 {:.0} 秒", (s.len() as f32 / self.fps).ceil()));
+            ui.add_space(6.0);
+            let label = if self.playing { "⏸ 一時停止" } else { "▶ 表示開始" };
+            if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(label).size(18.0))).clicked()
+            {
+                self.playing = !self.playing;
+                self.last_switch = Instant::now();
+            }
+            ui.horizontal(|ui| {
+                if ui.button("⏮ 前").clicked() {
+                    self.playing = false;
+                    self.idx = (self.idx + s.len() - 1) % s.len();
+                }
+                if ui.button("次 ⏭").clicked() {
+                    self.playing = false;
+                    self.idx = (self.idx + 1) % s.len();
+                }
+                if ui.button("⟲ 先頭").clicked() {
+                    self.idx = 0;
+                }
+            });
+            if ui.button(if self.fullscreen { "全画面を解除 (F11)" } else { "全画面 (F11)" }).clicked() {
+                self.fullscreen = !self.fullscreen;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            ui.label(RichText::new("Space: 再生/停止  ←→: 前後  ↑↓: 速度").small().weak());
+        }
+    }
+
+    fn send_central(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(len) = self.sender.as_ref().map(|s| s.len()) else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("送信するファイルを選択してください").size(20.0).weak());
+            });
+            return;
+        };
+
+        // キーボード操作
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::Space) {
+                self.playing = !self.playing;
+                self.last_switch = Instant::now();
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                self.playing = false;
+                self.idx = (self.idx + 1) % len;
+            }
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                self.playing = false;
+                self.idx = (self.idx + len - 1) % len;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                self.fps = (self.fps + 1.0).min(20.0);
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                self.fps = (self.fps - 1.0).max(1.0);
+            }
+        });
+
+        // 自動送り
+        if self.playing {
+            let period = Duration::from_secs_f32(1.0 / self.fps.max(1.0));
+            let el = self.last_switch.elapsed();
+            if el >= period {
+                self.idx = (self.idx + 1) % len;
+                self.last_switch = Instant::now();
+                ctx.request_repaint_after(period);
+            } else {
+                ctx.request_repaint_after(period - el);
+            }
+        }
+        self.update_qr_texture(&ctx);
+
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+        let label_h = 56.0;
+        let side = (rect.width().min(rect.height() - label_h) - 16.0).max(64.0);
+        ui.vertical_centered(|ui| {
+            ui.add_space(((rect.height() - label_h - side) / 2.0).max(0.0));
+            if let Some(tex) = &self.qr_tex {
+                let resp = ui.add(egui::Image::from_texture((tex.id(), Vec2::splat(side))).sense(egui::Sense::click()));
+                if resp.clicked() {
+                    self.playing = !self.playing;
+                    self.last_switch = Instant::now();
+                }
+            }
+            let label =
+                if self.idx == 0 { format!("情報 / {}", len - 1) } else { format!("{} / {}", self.idx, len - 1) };
+            ui.label(RichText::new(label).size(26.0).strong().color(Color32::BLACK));
+            ui.add(egui::ProgressBar::new((self.idx + 1) as f32 / len as f32).desired_height(6.0));
+        });
+    }
+
+    // =========================== 受信 ===========================
+
+    fn refresh_cameras(&mut self) {
+        match list_cameras() {
+            Ok(list) => {
+                if list.is_empty() {
+                    self.notify("カメラが見つかりません", true);
+                }
+                self.cameras = list;
+                self.cam_sel = self.cam_sel.min(self.cameras.len().saturating_sub(1));
+            }
+            Err(e) => self.notify(format!("カメラ一覧を取得できません: {e}"), true),
+        }
+    }
+
+    fn start_camera(&mut self, ctx: &egui::Context) {
+        if self.cameras.is_empty() {
+            self.refresh_cameras();
+        }
+        let Some((idx, _)) = self.cameras.get(self.cam_sel).cloned() else { return };
+        self.stop_camera();
+        self.worker = Some(CameraWorker::start(idx, ctx.clone()));
+        self.status = ("カメラを起動しています…".into(), Color32::GRAY);
+    }
+
+    fn stop_camera(&mut self) {
+        if let Some(mut w) = self.worker.take() {
+            w.stop();
+        }
+        self.cam_desc.clear();
+    }
+
+    fn poll_camera(&mut self, ctx: &egui::Context) {
+        let mut msgs = Vec::new();
+        if let Some(w) = &self.worker {
+            while let Ok(m) = w.rx.try_recv() {
+                msgs.push(m);
+            }
+        }
+        for m in msgs {
+            match m {
+                CamMsg::Opened(desc) => {
+                    self.cam_desc = desc;
+                    self.status = if self.receiver.total() == 0 {
+                        ("QR コードをカメラに向けてください".into(), Color32::GRAY)
+                    } else {
+                        ("続きを読み取っています".into(), Color32::GRAY)
+                    };
+                }
+                CamMsg::Error(e) => {
+                    self.notify(e.clone(), true);
+                    self.status = (e, Color32::LIGHT_RED);
+                    self.worker = None;
+                }
+                CamMsg::Frame { preview, codes, decode_ms } => {
+                    self.decode_ms = self.decode_ms * 0.8 + decode_ms * 0.2;
+                    match &mut self.preview {
+                        Some(t) => t.set(preview, TextureOptions::LINEAR),
+                        None => self.preview = Some(ctx.load_texture("cam", preview, TextureOptions::LINEAR)),
+                    }
+                    for c in codes {
+                        self.handle_code(&c, ctx);
+                        if self.result.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_code(&mut self, bytes: &[u8], ctx: &egui::Context) {
+        let ok = Color32::from_rgb(34, 197, 94);
+        let warn = Color32::from_rgb(245, 158, 11);
+        match self.receiver.push(bytes) {
+            Ok(PushOutcome::Started { .. }) | Ok(PushOutcome::Accepted { .. }) => {
+                self.flash = Some((ok, Instant::now()));
+                self.status = ("受信中…".into(), ok);
+            }
+            Ok(PushOutcome::Completed) => {
+                self.stop_camera();
+                if let Some(file) = self.receiver.file().cloned() {
+                    self.show_result(file, ctx);
+                }
+                self.status = ("受信完了 — SHA-256 検証済み".into(), ok);
+            }
+            Ok(PushOutcome::OutOfOrder { expected, got }) => {
+                self.flash = Some((warn, Instant::now()));
+                let s = if expected == 0 {
+                    format!("先頭 (情報) の QR を待っています… (#{got} を検出)")
+                } else {
+                    format!("#{expected} を待っています… (#{got} を検出)")
+                };
+                self.status = (s, warn);
+            }
+            Ok(PushOutcome::OtherSession) => {
+                self.status = ("別のファイルの QR です (切り替えるには「やり直す」)".into(), warn);
+            }
+            Ok(_) => {}
+            Err(ReceiverError::Frame(qrft_core::FrameError::BadMagic)) => {
+                self.status = ("このアプリの QR コードではありません".into(), warn);
+            }
+            Err(ReceiverError::Frame(_)) => {}
+            Err(e) => self.notify(format!("受信に失敗しました: {e}。最初からやり直します"), true),
+        }
+    }
+
+    fn show_result(&mut self, file: ReceivedFile, ctx: &egui::Context) {
+        let image = if mime::is_previewable_image(&file.mime) {
+            image::load_from_memory(&file.data).ok().map(|img| {
+                let img = img.thumbnail(1600, 1600).to_rgba8();
+                let ci =
+                    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                ctx.load_texture("result", ci, TextureOptions::LINEAR)
+            })
+        } else {
+            None
+        };
+        let text = mime::is_text(&file.mime)
+            .then(|| String::from_utf8_lossy(&file.data[..file.data.len().min(20_000)]).into_owned());
+        self.result = Some(Shown { file, image, text, saved_to: None });
+    }
+
+    fn save_result(&mut self) {
+        let Some(r) = &mut self.result else { return };
+        let dialog = rfd::FileDialog::new().set_title("保存先").set_file_name(&r.file.name);
+        if let Some(path) = dialog.save_file() {
+            match std::fs::write(&path, &r.file.data) {
+                Ok(()) => {
+                    r.saved_to = Some(path.clone());
+                    self.notify(format!("保存しました: {}", path.display()), false);
+                }
+                Err(e) => self.notify(format!("保存に失敗しました: {e}"), true),
+            }
+        }
+    }
+
+    fn reset_receive(&mut self) {
+        self.receiver.reset();
+        self.result = None;
+        self.status = ("QR コードをカメラに向けてください".into(), Color32::GRAY);
+    }
+
+    fn recv_side(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.heading("受信 (カメラ読み取り)");
+        ui.add_space(4.0);
+        if self.cameras.is_empty() && self.worker.is_none() {
+            ui.horizontal(|ui| {
+                if ui.button("🔍 カメラを検索").clicked() {
+                    self.refresh_cameras();
+                }
+            });
+        } else {
+            egui::ComboBox::from_id_salt("cam")
+                .width(ui.available_width())
+                .selected_text(self.cameras.get(self.cam_sel).map(|c| c.1.as_str()).unwrap_or("-"))
+                .show_ui(ui, |ui| {
+                    for (i, (_, name)) in self.cameras.iter().enumerate() {
+                        ui.selectable_value(&mut self.cam_sel, i, name);
+                    }
+                });
+        }
+        ui.add_space(4.0);
+        if self.worker.is_none() {
+            if ui
+                .add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new("📷 カメラ開始").size(18.0)))
+                .clicked()
+            {
+                if self.result.is_some() {
+                    self.reset_receive();
+                }
+                self.start_camera(&ctx);
+            }
+        } else if ui.add_sized([ui.available_width(), 32.0], egui::Button::new("■ 停止")).clicked() {
+            self.stop_camera();
+            self.status = ("停止中 (受信済みの分は保持されています)".into(), Color32::GRAY);
+        }
+        if !self.cam_desc.is_empty() {
+            ui.label(RichText::new(&self.cam_desc).small().weak());
+        }
+        ui.separator();
+
+        ui.label(RichText::new(&self.status.0).color(self.status.1).strong());
+        let total = self.receiver.total();
+        if total > 0 {
+            if let Some(h) = self.receiver.header() {
+                ui.label(format!("{} ({})", h.name, human_size(h.original_size)));
+            }
+            ui.add(egui::ProgressBar::new(self.receiver.progress()).text(format!(
+                "{} / {}",
+                self.receiver.received(),
+                total
+            )));
+        }
+        if self.worker.is_some() {
+            ui.label(RichText::new(format!("解析 {:.0} ms/枚", self.decode_ms)).small().weak());
+        }
+        ui.add_space(6.0);
+        if ui.button("↺ やり直す").clicked() {
+            self.reset_receive();
+        }
+    }
+
+    fn recv_central(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.result.is_some() {
+            self.result_view(ui);
+            return;
+        }
+        let Some(tex) = &self.preview else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("「カメラ開始」を押して、スマートフォン等に表示した QR コードを映してください")
+                        .size(18.0)
+                        .weak(),
+                );
+            });
+            return;
+        };
+        let avail = ui.available_size();
+        let ts = tex.resolution_vec2();
+        let scale = (avail.x / ts.x).min(avail.y / ts.y);
+        let size = ts * scale;
+        ui.vertical_centered(|ui| {
+            let r = ui.add(egui::Image::from_texture((tex.id(), size)));
+            if let Some((c, t)) = self.flash
+                && t.elapsed() < Duration::from_millis(250)
+            {
+                ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(6.0, c), egui::StrokeKind::Inside);
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        });
+    }
+
+    fn result_view(&mut self, ui: &mut egui::Ui) {
+        let mut save = false;
+        let mut again = false;
+        let Some(r) = &self.result else { return };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("✅ 受信完了");
+            ui.label(RichText::new(&r.file.name).size(18.0).strong());
+            ui.label(format!("{} · {} · SHA-256 検証済み", human_size(r.file.data.len() as u64), r.file.mime));
+            if let Some(p) = &r.saved_to {
+                ui.label(RichText::new(format!("保存先: {}", p.display())).color(Color32::from_rgb(34, 197, 94)));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui.add(egui::Button::new(RichText::new("💾 名前を付けて保存…").size(18.0))).clicked();
+                again = ui.add(egui::Button::new(RichText::new("📷 続けて受信").size(18.0))).clicked();
+            });
+            ui.add_space(8.0);
+            if let Some(tex) = &r.image {
+                let ts = tex.resolution_vec2();
+                let w = ui.available_width().min(ts.x);
+                ui.add(egui::Image::from_texture((tex.id(), ts * (w / ts.x))));
+            }
+            if let Some(t) = &r.text {
+                ui.add(egui::TextEdit::multiline(&mut t.as_str()).code_editor().desired_width(f32::INFINITY));
+            }
+        });
+        if save {
+            self.save_result();
+        }
+        if again {
+            let ctx = ui.ctx().clone();
+            self.reset_receive();
+            self.start_camera(&ctx);
+        }
+    }
+}
+
+fn is_shrinkable(m: &str) -> bool {
+    matches!(m, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // ドラッグ＆ドロップ
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(f) = dropped.into_iter().next() {
+            self.mode = Mode::Send;
+            let path = f.path().to_path_buf();
+            if path.is_file() {
+                self.load_path(path);
+            } else {
+                match f.bytes() {
+                    Ok(b) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file.bin".into());
+                        self.load_bytes(name, b);
+                    }
+                    Err(e) => self.notify(format!("ファイルを読み込めません: {e}"), true),
+                }
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+
+        self.poll_camera(&ctx);
+
+        if !self.fullscreen {
+            egui::Panel::top("top").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("QR File Transfer");
+                    ui.add_space(16.0);
+                    let prev = self.mode;
+                    ui.selectable_value(&mut self.mode, Mode::Send, RichText::new("📤 送信 (QR 表示)").size(16.0));
+                    ui.selectable_value(&mut self.mode, Mode::Recv, RichText::new("📷 受信 (読み取り)").size(16.0));
+                    if prev != self.mode {
+                        self.playing = false;
+                        if self.mode == Mode::Send {
+                            self.stop_camera();
+                        }
+                    }
+                    if let Some((m, err, t)) = &self.message
+                        && t.elapsed() < Duration::from_secs(6)
+                    {
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(m).color(if *err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }));
+                        ctx.request_repaint_after(Duration::from_secs(1));
+                    }
+                });
+            });
+            egui::Panel::left("side").resizable(true).default_size(300.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match self.mode {
+                    Mode::Send => self.send_side(ui),
+                    Mode::Recv => self.recv_side(ui),
+                });
+            });
+        }
+
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.mode {
+            Mode::Send => self.send_central(ui),
+            Mode::Recv => self.recv_central(ui),
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_camera();
+    }
+}

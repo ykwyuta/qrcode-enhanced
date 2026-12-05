@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="ネットワークを使わず、連続 QR コードとカメラだけでファイルを送受信します。">
+  <title>QR File Transfer</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css?v=__BUILD_ID__">
+</head>
+<body>
+  <noscript>このアプリには JavaScript / WebAssembly が必要です。</noscript>
+
+  <header class="topbar">
+    <h1>QR File Transfer</h1>
+    <span class="badge">オフライン転送</span>
+  </header>
+
+  <main>
+    <!-- ホーム -->
+    <section id="view-home" class="view">
+      <p class="lead">ファイルを圧縮して連続 QR コードに変換し、<br>カメラだけで受け渡します。通信は一切発生しません。</p>
+      <div class="home-buttons">
+        <button id="go-recv" class="big-btn primary">
+          <span class="icon">📷</span>
+          <span><b>受け取る</b><small>カメラで QR を読み取る</small></span>
+        </button>
+        <button id="go-send" class="big-btn">
+          <span class="icon">📤</span>
+          <span><b>送る</b><small>ファイルを QR で表示する</small></span>
+        </button>
+      </div>
+      <details class="howto">
+        <summary>使い方</summary>
+        <ol>
+          <li>送信側で「送る」を選び、ファイル (画像・文書など) を選択して表示を開始します。</li>
+          <li>受信側で「受け取る」を選び、カメラを QR コードに向けます。</li>
+          <li>QR は自動で切り替わります。受信側は<strong>番号順にしか受理しない</strong>ため、読み逃しても次の周回で自動的に補完されます。</li>
+          <li>受信が完了すると SHA-256 で検証され、すぐに保存・共有できます。</li>
+        </ol>
+        <p class="note">一度読み込めば機内モードでも動作します (オフライン対応)。</p>
+      </details>
+    </section>
+
+    <!-- 送信 -->
+    <section id="view-send" class="view" hidden>
+      <div class="card">
+        <label class="file-btn">
+          <input type="file" id="file-input">
+          <span>📁 ファイルを選択</span>
+        </label>
+        <div id="file-info" class="file-info" hidden></div>
+      </div>
+
+      <div class="card options">
+        <label>QR の大きさ (1 枚あたりのデータ量)
+          <select id="opt-chunk"></select>
+        </label>
+        <label>誤り訂正レベル
+          <select id="opt-ecc">
+            <option value="L" selected>L (容量優先)</option>
+            <option value="M">M (標準)</option>
+            <option value="Q">Q (読み取り優先)</option>
+          </select>
+        </label>
+        <label><span>表示速度 <output id="opt-fps-out">6</output> 枚/秒</span>
+          <input type="range" id="opt-fps" min="1" max="20" value="6">
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-shrink">
+          <span>画像を縮小して送る (JPEG に再圧縮)</span>
+        </label>
+        <label id="opt-shrink-size-row">縮小後の長辺
+          <select id="opt-shrink-size">
+            <option value="800">800 px</option>
+            <option value="1280" selected>1280 px</option>
+            <option value="1920">1920 px</option>
+            <option value="2560">2560 px</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="send-summary" class="summary" hidden></div>
+      <button id="send-start" class="big-btn primary wide" disabled>▶ QR 表示を開始</button>
+      <button class="back-btn" data-go="home">← 戻る</button>
+    </section>
+
+    <!-- 受信 -->
+    <section id="view-recv" class="view" hidden>
+      <div id="scanner" class="scanner">
+        <video id="video" playsinline muted autoplay></video>
+        <div class="guide" id="guide"><i></i><i></i><i></i><i></i></div>
+        <div id="cam-placeholder" class="cam-placeholder">
+          <button id="cam-start" class="big-btn primary">📷 カメラを起動</button>
+          <p class="note">QR コードを枠の中に収めてください。</p>
+        </div>
+      </div>
+
+      <div class="recv-status card">
+        <div class="status-row">
+          <span id="recv-status">待機中</span>
+          <span id="recv-count" class="count"></span>
+        </div>
+        <div class="progress"><div id="recv-bar"></div></div>
+        <div class="status-row small">
+          <span id="recv-file"></span>
+          <span id="recv-fps"></span>
+        </div>
+        <div class="recv-controls">
+          <button id="torch-btn" class="chip" hidden>🔦 ライト</button>
+          <button id="cam-switch" class="chip" hidden>🔄 カメラ切替</button>
+          <button id="recv-reset" class="chip">↺ やり直す</button>
+          <button id="cam-stop" class="chip" hidden>■ 停止</button>
+        </div>
+      </div>
+
+      <div id="result" class="card result" hidden>
+        <h2>✅ 受信完了</h2>
+        <div id="result-meta" class="result-meta"></div>
+        <div id="preview" class="preview">
+          <img id="preview-img" alt="プレビュー" hidden>
+          <pre id="preview-text" hidden></pre>
+        </div>
+        <div class="result-buttons">
+          <button id="save-btn" class="big-btn primary wide">💾 保存する</button>
+          <button id="share-btn" class="big-btn wide" hidden>↗ 共有 / 写真に保存</button>
+          <button id="again-btn" class="big-btn wide">📷 続けて受信</button>
+        </div>
+      </div>
+
+      <button class="back-btn" data-go="home">← 戻る</button>
+    </section>
+  </main>
+
+  <!-- 全画面 QR プレーヤー -->
+  <div id="player" class="player" hidden>
+    <div class="player-head">
+      <span id="player-name"></span>
+      <button id="player-close" class="chip">✕ 閉じる</button>
+    </div>
+    <div class="qr-wrap" id="qr-wrap">
+      <canvas id="qr-canvas"></canvas>
+    </div>
+    <div class="player-counter"><span id="player-index">1 / 1</span></div>
+    <div class="progress thin"><div id="player-bar"></div></div>
+    <div class="player-controls">
+      <button id="pl-prev" class="chip">⏮</button>
+      <button id="pl-slower" class="chip">－</button>
+      <button id="pl-toggle" class="chip play">⏸</button>
+      <button id="pl-faster" class="chip">＋</button>
+      <button id="pl-next" class="chip">⏭</button>
+    </div>
+    <div class="player-foot"><span id="player-fps"></span></div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <canvas id="work-canvas" hidden></canvas>
+
+  <script type="module" src="main.js?v=__BUILD_ID__"></script>
+</body>
+</html>

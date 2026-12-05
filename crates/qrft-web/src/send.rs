@@ -1,0 +1,446 @@
+//! 送信モード: ファイルを選んで連続 QR コードを全画面表示する。
+
+use crate::dom::{self, el, on, set_html, set_text, show};
+use crate::platform;
+use qrft_core::qr::{self, EcLevel, QrMatrix};
+use qrft_core::{CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, Sender, SenderOptions, human_size, image_opt, mime};
+use std::cell::RefCell;
+use std::rc::Rc;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::{Clamped, JsCast};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlSelectElement, ImageData,
+    KeyboardEvent,
+};
+
+const QUIET: usize = 4;
+
+struct Loaded {
+    name: String,
+    mime: String,
+    data: Vec<u8>,
+    preview_url: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    loaded: Option<Loaded>,
+    sender: Option<Rc<Sender>>,
+    cache: Vec<Option<QrMatrix>>,
+    ec: Option<EcLevel>,
+    idx: usize,
+    playing: bool,
+    fps: u32,
+    timer: Option<i32>,
+    wake: Option<JsValue>,
+    player_open: bool,
+    /// 再構築要求の世代番号 (古い非同期処理の結果を捨てるため)
+    generation: u32,
+    /// 概要表示のうち速度に依存しない部分
+    summary_base: String,
+}
+
+thread_local! {
+    static ST: RefCell<State> = RefCell::new(State { fps: 6, ..Default::default() });
+    static TICK: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    ST.with(|s| f(&mut s.borrow_mut()))
+}
+
+pub fn init() {
+    // チャンクサイズの選択肢
+    let sel: HtmlSelectElement = el("opt-chunk");
+    for (size, label) in CHUNK_PRESETS {
+        let o = dom::doc().create_element("option").unwrap();
+        o.set_text_content(Some(&format!("{label} — {size} B/枚")));
+        let _ = o.set_attribute("value", &size.to_string());
+        if *size == DEFAULT_CHUNK_SIZE {
+            let _ = o.set_attribute("selected", "");
+        }
+        let _ = sel.append_child(&o);
+    }
+
+    TICK.with(|t| {
+        *t.borrow_mut() = Some(Closure::<dyn FnMut()>::new(|| {
+            let len = with(|s| s.sender.as_ref().map(|x| x.len()).unwrap_or(0));
+            if len > 0 {
+                with(|s| s.idx = (s.idx + 1) % len);
+                draw();
+            }
+        }));
+    });
+
+    on("file-input", "change", |_| {
+        let input: HtmlInputElement = el("file-input");
+        if let Some(file) = input.files().and_then(|f| f.get(0)) {
+            spawn_local(load_file(file));
+        }
+    });
+
+    for id in ["opt-chunk", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
+        on(id, "change", |_| schedule_rebuild());
+    }
+    on("opt-fps", "input", |_| {
+        let v: HtmlInputElement = el("opt-fps");
+        let fps = v.value().parse().unwrap_or(6);
+        set_fps(fps);
+    });
+    update_shrink_row();
+
+    on("send-start", "click", |_| open_player());
+    on("player-close", "click", |_| close_player());
+    on("pl-toggle", "click", |_| toggle_play());
+    on("pl-prev", "click", |_| step(-1));
+    on("pl-next", "click", |_| step(1));
+    on("pl-slower", "click", |_| {
+        let f = with(|s| s.fps);
+        set_fps(f.saturating_sub(1).max(1));
+    });
+    on("pl-faster", "click", |_| {
+        let f = with(|s| s.fps);
+        set_fps((f + 1).min(30));
+    });
+    // QR をタップで一時停止/再開
+    on("qr-wrap", "click", |_| toggle_play());
+
+    dom::on_target(&dom::window(), "keydown", |e: Event| {
+        if !with(|s| s.player_open) {
+            return;
+        }
+        let k: KeyboardEvent = e.unchecked_into();
+        match k.key().as_str() {
+            " " => toggle_play(),
+            "ArrowLeft" => step(-1),
+            "ArrowRight" => step(1),
+            "ArrowUp" | "+" => set_fps((with(|s| s.fps) + 1).min(30)),
+            "ArrowDown" | "-" => set_fps(with(|s| s.fps).saturating_sub(1).max(1)),
+            "Escape" => close_player(),
+            _ => return,
+        }
+        k.prevent_default();
+    });
+    dom::on_target(&dom::window(), "resize", |_| {
+        if with(|s| s.player_open) {
+            draw();
+        }
+    });
+    // 画面復帰時に Wake Lock を取り直す (非表示になると自動解除されるため)
+    dom::on_target(&dom::doc(), "visibilitychange", |_| {
+        if with(|s| s.player_open) && dom::doc().visibility_state() == web_sys::VisibilityState::Visible {
+            spawn_local(async {
+                let w = platform::request_wake_lock().await;
+                with(|s| s.wake = w);
+            });
+        }
+    });
+}
+
+async fn load_file(file: web_sys::File) {
+    set_text("send-summary", "読み込み中…");
+    show("send-summary", true);
+    let buf = match JsFuture::from(file.array_buffer()).await {
+        Ok(b) => b,
+        Err(e) => {
+            dom::toast(&format!("ファイルを読み込めませんでした: {}", platform::err_text(&e)), true);
+            return;
+        }
+    };
+    let data = js_sys::Uint8Array::new(&buf).to_vec();
+    let name = file.name();
+    let mut mime_s = file.type_();
+    if mime_s.is_empty() {
+        mime_s = mime::guess_mime(&name).to_string();
+    }
+
+    let preview_url =
+        if mime_s.starts_with("image/") { web_sys::Url::create_object_url_with_blob(&file).ok() } else { None };
+    with(|s| {
+        if let Some(old) = s.loaded.as_ref().and_then(|l| l.preview_url.clone()) {
+            let _ = web_sys::Url::revoke_object_url(&old);
+        }
+    });
+
+    let mut info = format!(
+        "<b>{}</b><br>{} · {}",
+        dom::escape_html(&name),
+        human_size(data.len() as u64),
+        dom::escape_html(&mime_s)
+    );
+    if let Some(u) = &preview_url {
+        info.push_str(&format!("<img class=\"thumb\" src=\"{u}\" alt=\"\">"));
+    }
+    set_html("file-info", &info);
+    show("file-info", true);
+
+    // 大きな写真は縮小を既定で ON にする
+    let shrink: HtmlInputElement = el("opt-shrink");
+    if is_shrinkable(&mime_s) && data.len() > 1024 * 1024 {
+        shrink.set_checked(true);
+    }
+
+    with(|s| s.loaded = Some(Loaded { name, mime: mime_s, data, preview_url }));
+    update_shrink_row();
+    rebuild().await;
+}
+
+fn is_shrinkable(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
+}
+
+fn update_shrink_row() {
+    let is_img = with(|s| s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
+    let shrink: HtmlInputElement = el("opt-shrink");
+    let row: HtmlElement = el("opt-shrink");
+    row.parent_element().unwrap().unchecked_into::<HtmlElement>().set_hidden(!is_img);
+    show("opt-shrink-size-row", is_img && shrink.checked());
+}
+
+fn schedule_rebuild() {
+    update_shrink_row();
+    spawn_local(rebuild());
+}
+
+fn selected_ec() -> EcLevel {
+    let sel: HtmlSelectElement = el("opt-ecc");
+    match sel.value().as_str() {
+        "M" => EcLevel::M,
+        "Q" => EcLevel::Q,
+        _ => EcLevel::L,
+    }
+}
+
+async fn rebuild() {
+    let generation = with(|s| {
+        s.generation += 1;
+        s.generation
+    });
+    let Some((name, mime_s, data)) =
+        with(|s| s.loaded.as_ref().map(|l| (l.name.clone(), l.mime.clone(), l.data.clone())))
+    else {
+        return;
+    };
+    let start_btn: web_sys::HtmlButtonElement = el("send-start");
+    start_btn.set_disabled(true);
+    set_text("send-summary", "QR コードを準備しています…");
+    show("send-summary", true);
+    dom::sleep(30).await; // 表示を更新させる
+
+    let chunk: usize = el::<HtmlSelectElement>("opt-chunk").value().parse().unwrap_or(DEFAULT_CHUNK_SIZE);
+    let ec = selected_ec();
+    let shrink = el::<HtmlInputElement>("opt-shrink").checked() && is_shrinkable(&mime_s);
+    let max_side: u32 = el::<HtmlSelectElement>("opt-shrink-size").value().parse().unwrap_or(1280);
+
+    let mut note = String::new();
+    let (send_name, send_mime, send_data) = if shrink {
+        match image_opt::shrink_image(&name, &data, max_side, 82) {
+            Some(s) => {
+                note = format!(
+                    "画像を縮小: {}×{} / {} → <b>{}</b><br>",
+                    s.width,
+                    s.height,
+                    human_size(data.len() as u64),
+                    human_size(s.data.len() as u64)
+                );
+                (s.name, s.mime, s.data)
+            }
+            None => {
+                note = "画像は縮小しても小さくならないため元のまま送ります<br>".into();
+                (name, mime_s, data)
+            }
+        }
+    } else {
+        (name, mime_s, data)
+    };
+
+    let sender = Sender::new(
+        &send_name,
+        &send_mime,
+        &send_data,
+        &SenderOptions { chunk_size: chunk, compress: true, nonce: platform::random_u32() },
+    );
+    if with(|s| s.generation) != generation {
+        return; // より新しい再構築が走っている
+    }
+
+    let frames = sender.len();
+    let ver = qr::version_for(chunk + qrft_core::frame::FRAME_OVERHEAD, ec)
+        .map(|v| format!("バージョン {v}"))
+        .unwrap_or_else(|| "容量超過".into());
+    let packed = sender.header.packed_size;
+    let compress_note = if sender.header.is_deflated() {
+        format!("圧縮後 <b>{}</b>", human_size(packed))
+    } else {
+        format!("<b>{}</b> (圧縮効果なし)", human_size(packed))
+    };
+    with(|s| {
+        s.summary_base = format!("{note}{compress_note} → QR <b>{frames}</b> 枚 ({ver})");
+        s.cache = vec![None; frames];
+        s.sender = Some(Rc::new(sender));
+        s.ec = Some(ec);
+        s.idx = 0;
+    });
+    render_summary();
+    start_btn.set_disabled(false);
+}
+
+fn render_summary() {
+    let (base, frames, fps) =
+        with(|s| (s.summary_base.clone(), s.sender.as_ref().map(|x| x.len()).unwrap_or(0), s.fps.max(1)));
+    if frames == 0 {
+        return;
+    }
+    set_html(
+        "send-summary",
+        &format!("{base}<br>1 周 約 <b>{:.0}</b> 秒 ({fps} 枚/秒)", (frames as f64 / fps as f64).ceil()),
+    );
+}
+
+fn open_player() {
+    if with(|s| s.sender.is_none()) {
+        return;
+    }
+    let name = with(|s| s.sender.as_ref().unwrap().header.name.clone());
+    set_text("player-name", &name);
+    show("player", true);
+    with(|s| {
+        s.player_open = true;
+        s.idx = 0;
+    });
+    platform::request_fullscreen(&el::<web_sys::Element>("player"));
+    spawn_local(async {
+        let w = platform::request_wake_lock().await;
+        with(|s| s.wake = w);
+    });
+    // 全画面化でサイズが変わってから描画
+    draw();
+    dom::set_timeout(250, draw);
+    play(true);
+}
+
+pub fn close_player() {
+    if !with(|s| s.player_open) {
+        return;
+    }
+    play(false);
+    let wake = with(|s| {
+        s.player_open = false;
+        s.wake.take()
+    });
+    platform::release_wake_lock(wake);
+    platform::exit_fullscreen();
+    show("player", false);
+}
+
+fn play(on: bool) {
+    let (old, fps) = with(|s| {
+        s.playing = on;
+        (s.timer.take(), s.fps)
+    });
+    if let Some(id) = old {
+        dom::window().clear_interval_with_handle(id);
+    }
+    if on {
+        let id = TICK.with(|t| {
+            let t = t.borrow();
+            let f = t.as_ref().unwrap().as_ref().unchecked_ref();
+            dom::window().set_interval_with_callback_and_timeout_and_arguments_0(f, (1000 / fps.max(1)) as i32).ok()
+        });
+        with(|s| s.timer = id);
+    }
+    set_text("pl-toggle", if on { "⏸" } else { "▶" });
+    update_fps_label();
+}
+
+fn toggle_play() {
+    let p = with(|s| s.playing);
+    play(!p);
+}
+
+fn step(d: i32) {
+    play(false);
+    let len = with(|s| s.sender.as_ref().map(|x| x.len()).unwrap_or(0)) as i32;
+    if len == 0 {
+        return;
+    }
+    with(|s| s.idx = ((s.idx as i32 + d).rem_euclid(len)) as usize);
+    draw();
+}
+
+fn set_fps(fps: u32) {
+    let playing = with(|s| {
+        s.fps = fps;
+        s.playing
+    });
+    let input: HtmlInputElement = el("opt-fps");
+    input.set_value(&fps.min(20).to_string());
+    set_text("opt-fps-out", &fps.to_string());
+    if playing {
+        play(true);
+    }
+    update_fps_label();
+    render_summary();
+}
+
+fn update_fps_label() {
+    let (fps, playing) = with(|s| (s.fps, s.playing));
+    set_text(
+        "player-fps",
+        &format!("{fps} 枚/秒{} — QR をタップで一時停止 / ＋－で速度変更", if playing { "" } else { " (一時停止中)" }),
+    );
+}
+
+/// 現在のフレームをキャンバスに描画する。
+fn draw() {
+    let Some((sender, idx, ec)) = with(|s| s.sender.clone().map(|x| (x, s.idx, s.ec.unwrap_or(EcLevel::L)))) else {
+        return;
+    };
+    let matrix = with(|s| s.cache.get(idx).cloned().flatten());
+    let matrix = match matrix {
+        Some(m) => m,
+        None => match qr::encode(sender.frame(idx), ec) {
+            Ok(m) => {
+                with(|s| {
+                    if let Some(slot) = s.cache.get_mut(idx) {
+                        *slot = Some(m.clone());
+                    }
+                });
+                m
+            }
+            Err(e) => {
+                dom::toast(&format!("QR を生成できません: {e}"), true);
+                play(false);
+                return;
+            }
+        },
+    };
+
+    let wrap: HtmlElement = el("qr-wrap");
+    let dpr = dom::window().device_pixel_ratio().max(1.0);
+    let avail = (wrap.client_width().min(wrap.client_height()) as f64 - 16.0).max(100.0) * dpr;
+    let modules = matrix.size_with_quiet(QUIET);
+    let scale = ((avail / modules as f64).floor() as usize).max(1);
+    let (n, rgba) = matrix.render_rgba(scale, QUIET);
+
+    let canvas: HtmlCanvasElement = el("qr-canvas");
+    if canvas.width() != n as u32 {
+        canvas.set_width(n as u32);
+        canvas.set_height(n as u32);
+    }
+    let css = format!("{}px", (n as f64 / dpr).floor());
+    let st = canvas.style();
+    let _ = st.set_property("width", &css);
+    let _ = st.set_property("height", &css);
+    let ctx: CanvasRenderingContext2d = canvas.get_context("2d").unwrap().unwrap().unchecked_into();
+    if let Ok(img) = ImageData::new_with_u8_clamped_array_and_sh(Clamped(&rgba), n as u32, n as u32) {
+        let _ = ctx.put_image_data(&img, 0.0, 0.0);
+    }
+
+    let len = sender.len();
+    let label = if idx == 0 { format!("情報 / {}", len - 1) } else { format!("{idx} / {}", len - 1) };
+    set_text("player-index", &label);
+    let bar: HtmlElement = el("player-bar");
+    let _ = bar.style().set_property("width", &format!("{:.1}%", (idx + 1) as f64 * 100.0 / len as f64));
+}
