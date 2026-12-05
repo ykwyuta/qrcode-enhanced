@@ -1,6 +1,6 @@
 [package]
 name = "qrft-desktop"
-description = "QR File Transfer - ネイティブ (Windows) アプリ"
+description = "QR File Transfer - ネイティブ (Windows x64 / ARM64) アプリ"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,3 +16,7 @@ egui = "0.38"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+
+# Windows on ARM では OpenGL ドライバが無い (または互換パック頼みの) 環境があるため、DirectX 12 (wgpu) で描画する
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }

@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/qrft-core", "crates/qrft-web", "crates/qrft-desktop"]
+members = ["crates/qrft-core", "crates/qrft-web", "crates/qrft-desktop", "crates/qrft-cli"]
 default-members = ["crates/qrft-core"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [profile.release]
 opt-level = 3

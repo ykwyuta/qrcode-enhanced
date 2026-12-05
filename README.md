@@ -4,7 +4,8 @@
 ネットワーク (Wi-Fi / Bluetooth / ケーブル) は一切使いません。
 
 - **Pure Rust** 実装 (圧縮・フレーム化・QR 生成・QR 読み取り・UI ロジックすべて Rust)
-- **Windows ネイティブアプリ** (egui + Media Foundation カメラ)
+- **Windows ネイティブアプリ** (egui + Media Foundation カメラ)。x64 / ARM64 版
+- **Linux 向け CLI (送信専用)** — ターミナルにコードを表示、または PNG に書き出し。x86_64 / aarch64 の静的バイナリ
 - **WebAssembly ブラウザアプリ** (スマートフォン最適化 / Cloudflare に静的サイトとしてデプロイ)
 - 画像・PDF・テキストなど **任意のファイル** に対応 (画像はプレビュー付き、送信時に縮小も可能)
 - **テキストを直接入力して送信** (メモ・URL・設定値など)。受信側は全文表示してワンタップでコピー
@@ -111,6 +112,7 @@ crates/
   qrft-core/      コア (圧縮・フレーム・順序制御・QR 生成/読み取り・画像縮小)  ※ プラットフォーム非依存
   qrft-desktop/   Windows ネイティブアプリ (eframe/egui, nokhwa)
   qrft-web/       WebAssembly フロントエンド (wasm-bindgen, web-sys)
+  qrft-cli/       コマンドライン版 (送信専用, clap + crossterm)
 web/              静的サイトの HTML/CSS 骨組み・PWA マニフェスト・Service Worker
 scripts/          ビルドスクリプト
 wrangler.jsonc    Cloudflare (Workers 静的アセット) 設定
@@ -121,9 +123,24 @@ wrangler.jsonc    Cloudflare (Workers 静的アセット) 設定
 
 ## Windows ネイティブ版
 
+### 入手
+
+GitHub Actions が x64 版と ARM64 版 (Snapdragon などの Windows on ARM 向け) をそれぞれネイティブ環境でビルドします。
+
+- `v*` タグを付けると Releases に `qrft-windows-<tag>-x64.zip` / `qrft-windows-<tag>-arm64.zip` が添付されます
+- 各プッシュのビルドは Actions の実行結果 (Artifacts) からも取得できます
+
+描画は x64 版が OpenGL、ARM64 版が DirectX 12 (wgpu) です (Windows on ARM には OpenGL ドライバが無い環境があるため)。
+
+### ビルド
+
 ```powershell
 cargo run -p qrft-desktop --release
 # 実行ファイル: target\release\qrft.exe
+
+# ARM64 版 (Visual Studio の「ARM64 ビルドツール」が必要。ARM64 機ならそのまま上のコマンドでも可)
+rustup target add aarch64-pc-windows-msvc
+cargo build -p qrft-desktop --release --target aarch64-pc-windows-msvc
 ```
 
 Linux から Windows 向けにクロスビルドする場合 (mingw-w64 が必要):
@@ -140,6 +157,46 @@ cargo build -p qrft-desktop --release --target x86_64-pc-windows-gnu
 - **受信**: カメラを選んで「カメラ開始」→ スマートフォンに表示した QR を映す。1 枚受理するごとに映像の下に
   「✅ #n 受信 — 送信側で「次へ」を押してください」と表示 → 完了後「名前を付けて保存」。
 - 日本語表示には Windows 標準のフォント (游ゴシック / メイリオ等) を使用します。
+
+## CLI 版 (Linux, 送信専用)
+
+ターミナルに連続コードを表示し、スマートフォンの Web 版 (または Windows 版) で受け取ります。
+SSH 先のサーバーや Raspberry Pi からファイルを取り出す用途を想定しています。
+
+### 入手
+
+GitHub Actions がビルドした静的バイナリ (musl, 依存ライブラリなし) を使います。
+
+- `v*` タグを付けると Releases に `qrft-cli-<tag>-linux-x86_64.tar.gz` / `…-linux-aarch64.tar.gz` が添付されます
+- 各プッシュのビルドは Actions の実行結果 (Artifacts) からも取得できます
+
+自分でビルドする場合:
+
+```bash
+cargo build -p qrft-cli --release                                    # 実行環境向け
+rustup target add aarch64-unknown-linux-musl
+cargo zigbuild -p qrft-cli --release --target aarch64-unknown-linux-musl   # ARM 向けクロスビルド (cargo-zigbuild)
+```
+
+### 使い方
+
+```bash
+qrft-cli send report.pdf                  # QR をターミナルに表示 (端末に収まる最大サイズを自動選択)
+qrft-cli send photo.jpg -c color4         # 4 色カラーコード (QR の約 2 倍)
+qrft-cli send data.bin -c color8 -s 96    # 8 色・グリッド 96
+qrft-cli send --text "Wi-Fi パスワード…"   # テキストを送る (受信側は表示してコピー)
+dmesg | qrft-cli send - --message         # 標準入力をテキストとして送る
+qrft-cli send big.png --shrink 1280       # 画像を縮小 (JPEG) してから送る
+qrft-cli send file.zip --auto 3           # 自動送り (3 枚/秒)
+qrft-cli export file.zip -o frames -c color4   # PNG (frame-0000.png …) に書き出す
+```
+
+表示中のキー: **Space / Enter / →** 次へ、**←** 戻る、**a** 自動送りの切り替え、**+ / -** 速度、**q** 終了。
+
+- 受信側に「✅ #n 受信」と出たら次へ進めます (手動送り)
+- 上下 2 画素を 1 文字 (`▀` + 24 bit カラー) で描くため、**True Color 対応の端末**が必要です
+  (GNOME Terminal・Windows Terminal・iTerm2・Kitty・WezTerm など。SSH 越しでも可)
+- コードが大きいほど端末の文字数が必要です。読み取りにくい場合は端末の文字を小さくしてウィンドウを大きくするか、`-s` を小さくしてください
 
 ## WebAssembly 版 (スマートフォン向け)
 
@@ -192,6 +249,7 @@ Cloudflare ダッシュボードの Git 連携 (Workers Builds) を使う場合�
 
 ```bash
 cargo test -p qrft-core --all-features
+cargo test -p qrft-cli     # CLI の PNG 書き出し → 読み取りの往復テスト
 ```
 
 QR 画像の生成 → 読み取り → 順序制御 → 復元までを通しで検証するテストを含みます。
@@ -200,3 +258,15 @@ QR 画像の生成 → 読み取り → 順序制御 → 復元までを通し�
 `color_stress` は彩度低下・混色を強めた条件での 4 色 / 8 色の比較)。
 `cargo run -p qrft-core --example make_y4m -- <file> out.y4m [chunk|c64|c8-64]` で QR 列 (`c64` ならグリッド 64 の 4 色カラーコード列、`c8-64` なら 8 色) を Y4M 動画にでき、
 Chromium の偽カメラ (`--use-file-for-fake-video-capture=out.y4m`) で Web 版の受信を自動テストできます。
+
+## ライセンス
+
+[GNU General Public License v3.0 or later](LICENSE) (GPL-3.0-or-later)
+
+Copyright (C) 2026 qrcode-enhanced contributors
+
+このプログラムはフリーソフトウェアです。GNU 一般公衆利用許諾書 (バージョン 3、または任意で以降のバージョン) の
+条件の下で再配布・改変できます。このプログラムは有用であることを願って配布されますが、**一切の保証はありません**。
+詳しくは [LICENSE](LICENSE) を参照してください。
+
+依存クレートはそれぞれのライセンス (MIT / Apache-2.0 など、GPLv3 と両立するもの) に従います。
