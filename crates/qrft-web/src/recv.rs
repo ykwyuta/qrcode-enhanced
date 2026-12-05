@@ -3,7 +3,8 @@
 use crate::dom::{self, el, on, set_html, set_text, show};
 use crate::platform;
 use js_sys::{Object, Reflect};
-use qrft_core::{PushOutcome, Receiver, human_size, mime, qr};
+use qrft_core::symbol::Scanner;
+use qrft_core::{PushOutcome, Receiver, human_size, mime};
 use std::cell::RefCell;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -19,6 +20,7 @@ const ANALYZE_MAX: u32 = 1000;
 #[derive(Default)]
 struct State {
     receiver: Receiver,
+    scanner: Scanner,
     stream: Option<MediaStream>,
     scanning: bool,
     starting: bool,
@@ -304,7 +306,7 @@ fn scan_tick() {
         let sx = (vw - side) / 2;
         let sy = (vh - side) / 2;
         let t0 = dom::now_ms();
-        let luma = CTX.with(|c| {
+        let frame = CTX.with(|c| {
             let c = c.borrow();
             let ctx = c.as_ref()?;
             let canvas = ctx.canvas()?;
@@ -325,11 +327,11 @@ fn scan_tick() {
             )
             .ok()?;
             let img = ctx.get_image_data(0.0, 0.0, t as f64, t as f64).ok()?;
-            let rgba = img.data();
-            Some(qr::rgba_to_luma_scaled(t as usize, t as usize, &rgba, t as usize))
+            Some(img.data().0)
         });
-        if let Some((w, h, luma)) = luma {
-            let codes = qr::decode_luma(w, h, &luma);
+        if let Some(rgba) = frame {
+            // QR とカラーコードの両方を探す (直前に読めた種類を優先)
+            let codes = with(|s| s.scanner.scan_rgba(t as usize, t as usize, &rgba));
             let dt = dom::now_ms() - t0;
             with(|s| {
                 s.stat_frames += 1;

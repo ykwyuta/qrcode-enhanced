@@ -3,7 +3,8 @@
 use crate::camera::{CamMsg, CameraWorker, list_cameras};
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use nokhwa::utils::CameraIndex;
-use qrft_core::qr::{self, EcLevel, QrMatrix};
+use qrft_core::colorcode::{self, GRID_PRESETS};
+use qrft_core::symbol::{CodeKind, CodeSpec, Symbol};
 use qrft_core::{
     CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, PushOutcome, ReceivedFile, Receiver, ReceiverError, Sender, SenderOptions,
     human_size, image_opt, mime,
@@ -41,14 +42,20 @@ pub struct App {
     text: String,
     /// テキスト変更後、再構築を待っている時刻 (入力中の連続再圧縮を避ける)
     text_dirty: Option<Instant>,
+    kind: CodeKind,
     chunk: usize,
-    ec: EcLevel,
+    /// カラーコードのグリッドサイズ
+    grid: usize,
+    /// 誤り訂正 0=L 1=M 2=Q
+    ecc: u8,
     fps: f32,
     shrink: bool,
     shrink_side: u32,
     sender: Option<Sender>,
     summary: String,
-    matrices: Vec<Option<QrMatrix>>,
+    matrices: Vec<Option<Symbol>>,
+    /// 現在の送信データを組んだときの設定
+    built_spec: Option<CodeSpec>,
     idx: usize,
     shown_idx: Option<usize>,
     playing: bool,
@@ -82,8 +89,10 @@ impl App {
             text_mode: false,
             text: String::new(),
             text_dirty: None,
+            kind: CodeKind::Qr,
             chunk: DEFAULT_CHUNK_SIZE,
-            ec: EcLevel::L,
+            grid: colorcode::DEFAULT_GRID,
+            ecc: 0,
             fps: 2.0,
             auto: false,
             shrink: false,
@@ -91,6 +100,7 @@ impl App {
             sender: None,
             summary: String::new(),
             matrices: Vec::new(),
+            built_spec: None,
             idx: 0,
             shown_idx: None,
             playing: false,
@@ -193,31 +203,39 @@ impl App {
         let nonce = Instant::now().elapsed().subsec_nanos()
             ^ std::process::id().rotate_left(16)
             ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let sender = Sender::new(name, m, data, &SenderOptions { chunk_size: self.chunk, compress: true, nonce });
+        let spec = self.spec();
+        let sender =
+            Sender::new(name, m, data, &SenderOptions { chunk_size: spec.chunk_size(), compress: true, nonce });
         // 実際に最も大きいフレームでバージョンを見積もる (短いテキストなら小さな QR になる)
         let max_frame = sender.frames().iter().map(Vec::len).max().unwrap_or(0);
-        let ver =
-            qr::version_for(max_frame, self.ec).map(|v| format!("バージョン {v}")).unwrap_or_else(|| "容量超過".into());
+        let ver = spec.describe(max_frame);
         let packed = if sender.header.is_deflated() {
             format!("圧縮後 {}", human_size(sender.header.packed_size))
         } else {
             format!("{} (圧縮効果なし)", human_size(sender.header.packed_size))
         };
-        self.summary = format!("{note}{packed} → QR {} 枚 ({ver})", sender.len());
+        self.summary = format!("{note}{packed} → コード {} 枚 ({ver})", sender.len());
         self.matrices = vec![None; sender.len()];
+        self.built_spec = Some(spec);
         self.sender = Some(sender);
         self.idx = 0;
         self.shown_idx = None;
     }
 
-    fn matrix(&mut self, idx: usize) -> Option<QrMatrix> {
+    fn spec(&self) -> CodeSpec {
+        let size = if self.kind == CodeKind::Color { self.grid } else { self.chunk };
+        CodeSpec { kind: self.kind, ecc: self.ecc, size }
+    }
+
+    fn matrix(&mut self, idx: usize) -> Option<Symbol> {
         let sender = self.sender.as_ref()?;
+        let spec = self.built_spec?;
         if self.matrices[idx].is_none() {
-            match qr::encode(sender.frame(idx), self.ec) {
+            match spec.encode(sender.frame(idx)) {
                 Ok(m) => self.matrices[idx] = Some(m),
                 Err(e) => {
                     self.playing = false;
-                    self.notify(format!("QR を生成できません: {e}"), true);
+                    self.notify(format!("コードを生成できません: {e}"), true);
                     return None;
                 }
             }
@@ -230,7 +248,7 @@ impl App {
             return;
         }
         let Some(m) = self.matrix(self.idx) else { return };
-        let (n, rgba) = m.render_rgba(1, 4);
+        let (n, rgba) = m.render_rgba(1);
         let img = ColorImage::from_rgba_unmultiplied([n, n], &rgba);
         match &mut self.qr_tex {
             Some(t) => t.set(img, TextureOptions::NEAREST),
@@ -302,19 +320,43 @@ impl App {
         }
         ui.separator();
 
-        ui.label("QR の大きさ (1 枚あたりのデータ量)");
-        egui::ComboBox::from_id_salt("chunk")
-            .width(ui.available_width())
-            .selected_text(format!("{} B/枚", self.chunk))
-            .show_ui(ui, |ui| {
-                for (size, label) in CHUNK_PRESETS {
-                    changed |= ui.selectable_value(&mut self.chunk, *size, format!("{label} — {size} B/枚")).changed();
-                }
-            });
+        ui.label("コードの種類");
+        ui.horizontal(|ui| {
+            changed |= ui.selectable_value(&mut self.kind, CodeKind::Qr, "QR (白黒・互換)").changed();
+            changed |= ui.selectable_value(&mut self.kind, CodeKind::Color, "カラー (8 色・高密度)").changed();
+        });
+        if self.kind == CodeKind::Qr {
+            ui.label("QR の大きさ (1 枚あたりのデータ量)");
+            egui::ComboBox::from_id_salt("chunk")
+                .width(ui.available_width())
+                .selected_text(format!("{} B/枚", self.chunk))
+                .show_ui(ui, |ui| {
+                    for (size, label) in CHUNK_PRESETS {
+                        changed |=
+                            ui.selectable_value(&mut self.chunk, *size, format!("{label} — {size} B/枚")).changed();
+                    }
+                });
+        } else {
+            ui.label("カラーコードの細かさ");
+            egui::ComboBox::from_id_salt("grid")
+                .width(ui.available_width())
+                .selected_text(format!("{0}×{0} セル", self.grid))
+                .show_ui(ui, |ui| {
+                    for (n, label) in GRID_PRESETS {
+                        let cap = colorcode::capacity(*n, colorcode::Ecc::Low);
+                        changed |= ui
+                            .selectable_value(&mut self.grid, *n, format!("{label} — {n}×{n} / 最大 {cap} B/枚"))
+                            .changed();
+                    }
+                });
+            ui.label(
+                RichText::new("画面の明るさを最大にし、コード全体 (黒枠) を正面から映してください").small().weak(),
+            );
+        }
         ui.label("誤り訂正レベル");
         ui.horizontal(|ui| {
-            for (lv, label) in [(EcLevel::L, "L"), (EcLevel::M, "M"), (EcLevel::Q, "Q")] {
-                changed |= ui.selectable_value(&mut self.ec, lv, label).changed();
+            for (lv, label) in [(0u8, "L"), (1, "M"), (2, "Q")] {
+                changed |= ui.selectable_value(&mut self.ecc, lv, label).changed();
             }
         });
         ui.label("QR の切り替え方");
