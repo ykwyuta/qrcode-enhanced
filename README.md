@@ -4,7 +4,7 @@
 ネットワーク (Wi-Fi / Bluetooth / ケーブル) は一切使いません。
 
 - **Pure Rust** 実装 (圧縮・フレーム化・QR 生成・QR 読み取り・UI ロジックすべて Rust)
-- **Windows ネイティブアプリ** (egui + Media Foundation カメラ)
+- **Windows ネイティブアプリ** (egui + Media Foundation カメラ)。x64 / ARM64 版
 - **Linux 向け CLI (送信専用)** — ターミナルにコードを表示、または PNG に書き出し。x86_64 / aarch64 の静的バイナリ
 - **WebAssembly ブラウザアプリ** (スマートフォン最適化 / Cloudflare に静的サイトとしてデプロイ)
 - 画像・PDF・テキストなど **任意のファイル** に対応 (画像はプレビュー付き、送信時に縮小も可能)
@@ -123,9 +123,24 @@ wrangler.jsonc    Cloudflare (Workers 静的アセット) 設定
 
 ## Windows ネイティブ版
 
+### 入手
+
+GitHub Actions が x64 版と ARM64 版 (Snapdragon などの Windows on ARM 向け) をそれぞれネイティブ環境でビルドします。
+
+- `v*` タグを付けると Releases に `qrft-windows-<tag>-x64.zip` / `qrft-windows-<tag>-arm64.zip` が添付されます
+- 各プッシュのビルドは Actions の実行結果 (Artifacts) からも取得できます
+
+描画は x64 版が OpenGL、ARM64 版が DirectX 12 (wgpu) です (Windows on ARM には OpenGL ドライバが無い環境があるため)。
+
+### ビルド
+
 ```powershell
 cargo run -p qrft-desktop --release
 # 実行ファイル: target\release\qrft.exe
+
+# ARM64 版 (Visual Studio の「ARM64 ビルドツール」が必要。ARM64 機ならそのまま上のコマンドでも可)
+rustup target add aarch64-pc-windows-msvc
+cargo build -p qrft-desktop --release --target aarch64-pc-windows-msvc
 ```
 
 Linux から Windows 向けにクロスビルドする場合 (mingw-w64 が必要):
