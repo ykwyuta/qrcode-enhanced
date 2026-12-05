@@ -1,0 +1,14 @@
+{
+  "name": "qrcode-enhanced",
+  "private": true,
+  "description": "QR File Transfer の WebAssembly 版を Cloudflare にデプロイするための設定",
+  "scripts": {
+    "build": "bash scripts/build-web.sh",
+    "dev": "npm run build && wrangler dev",
+    "preview": "npm run build && wrangler dev --remote",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}
