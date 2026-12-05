@@ -67,7 +67,7 @@ jobs:
           mkdir -p "dist/$name"
           cp target/${{ matrix.target }}/release/qrft-cli "dist/$name/"
           strip "dist/$name/qrft-cli" || true
-          cp README.md "dist/$name/"
+          cp README.md LICENSE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           echo "name=$name" >> "$GITHUB_OUTPUT"

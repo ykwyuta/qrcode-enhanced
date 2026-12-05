@@ -243,3 +243,15 @@ QR 画像の生成 → 読み取り → 順序制御 → 復元までを通し�
 `color_stress` は彩度低下・混色を強めた条件での 4 色 / 8 色の比較)。
 `cargo run -p qrft-core --example make_y4m -- <file> out.y4m [chunk|c64|c8-64]` で QR 列 (`c64` ならグリッド 64 の 4 色カラーコード列、`c8-64` なら 8 色) を Y4M 動画にでき、
 Chromium の偽カメラ (`--use-file-for-fake-video-capture=out.y4m`) で Web 版の受信を自動テストできます。
+
+## ライセンス
+
+[GNU General Public License v3.0 or later](LICENSE) (GPL-3.0-or-later)
+
+Copyright (C) 2026 qrcode-enhanced contributors
+
+このプログラムはフリーソフトウェアです。GNU 一般公衆利用許諾書 (バージョン 3、または任意で以降のバージョン) の
+条件の下で再配布・改変できます。このプログラムは有用であることを願って配布されますが、**一切の保証はありません**。
+詳しくは [LICENSE](LICENSE) を参照してください。
+
+依存クレートはそれぞれのライセンス (MIT / Apache-2.0 など、GPLv3 と両立するもの) に従います。
