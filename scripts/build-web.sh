@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # WebAssembly 版をビルドして dist/ に静的サイトを生成する。
-#   必要: rustup target add wasm32-unknown-unknown
-#         cargo install wasm-bindgen-cli --version <Cargo.lock の wasm-bindgen と同じ版>
+#   Rust / wasm32 ターゲット / wasm-bindgen-cli が無ければ自動で導入する
+#   (Cloudflare Workers Builds などクリーンなビルド環境でもそのまま動く)。
 #   任意: wasm-opt (binaryen) があればサイズ最適化する
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,10 +9,42 @@ cd "$(dirname "$0")/.."
 OUT=dist
 PROFILE=${PROFILE:-release}
 
+TOOLS="$PWD/.tools"
+mkdir -p "$TOOLS/bin"
+export PATH="$TOOLS/bin:$HOME/.cargo/bin:$PATH"
+
+# ---- Rust ツールチェーン (Cloudflare 等のビルド環境には無いので自動で入れる) ----
+if ! command -v rustup >/dev/null; then
+  echo "==> Rust が見つからないため rustup で導入します"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+if command -v rustup >/dev/null && ! rustup target list --installed | grep -qx wasm32-unknown-unknown; then
+  rustup target add wasm32-unknown-unknown
+fi
+
+# ---- wasm-bindgen-cli (Cargo.lock の wasm-bindgen と同じ版が必要) ----
 WB_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/version = |"/,""); print; exit}' Cargo.lock)
-if ! command -v wasm-bindgen >/dev/null || [[ "$(wasm-bindgen --version | awk '{print $2}')" != "$WB_VER" ]]; then
-  echo "wasm-bindgen-cli $WB_VER が必要です: cargo install wasm-bindgen-cli --version $WB_VER --locked" >&2
-  exit 1
+wb_ok() { command -v wasm-bindgen >/dev/null && [[ "$(wasm-bindgen --version | awk '{print $2}')" == "$WB_VER" ]]; }
+if ! wb_ok; then
+  echo "==> wasm-bindgen-cli $WB_VER を導入します"
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)  WB_TRIPLE=x86_64-unknown-linux-musl ;;
+    Linux-aarch64) WB_TRIPLE=aarch64-unknown-linux-gnu ;;
+    Darwin-x86_64) WB_TRIPLE=x86_64-apple-darwin ;;
+    Darwin-arm64)  WB_TRIPLE=aarch64-apple-darwin ;;
+    *)             WB_TRIPLE= ;;
+  esac
+  WB_URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WB_VER/wasm-bindgen-$WB_VER-$WB_TRIPLE.tar.gz"
+  if [[ -n "$WB_TRIPLE" ]] && curl -sSfL "$WB_URL" | tar xz -C "$TOOLS" \
+      && cp "$TOOLS/wasm-bindgen-$WB_VER-$WB_TRIPLE/wasm-bindgen" "$TOOLS/bin/"; then
+    :
+  else
+    echo "==> ビルド済みバイナリを取得できないためソースからビルドします"
+    cargo install wasm-bindgen-cli --version "$WB_VER" --locked --root "$TOOLS"
+  fi
+  wb_ok || { echo "wasm-bindgen-cli $WB_VER を用意できませんでした" >&2; exit 1; }
 fi
 
 cargo build -p qrft-web --profile "$PROFILE" --target wasm32-unknown-unknown
