@@ -170,3 +170,46 @@ pub async fn read_clipboard_text() -> Option<String> {
     let p: js_sys::Promise = call(&cb, "readText", &[]).ok()?.dyn_into().ok()?;
     JsFuture::from(p).await.ok()?.as_string()
 }
+
+thread_local! {
+    static AUDIO: std::cell::RefCell<Option<web_sys::AudioContext>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 効果音を鳴らせるようにする。iOS などはユーザー操作中に呼ぶ必要がある。
+pub fn unlock_audio() {
+    AUDIO.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.is_none() {
+            *a = web_sys::AudioContext::new().ok();
+        }
+        if let Some(ctx) = a.as_ref() {
+            let _ = ctx.resume();
+        }
+    });
+}
+
+/// 短いビープ音 (受理の合図)。
+pub fn beep(freq: f32, ms: f64) {
+    AUDIO.with(|a| {
+        if let Some(ctx) = a.borrow().as_ref() {
+            let _ = play_tone(ctx, freq, ms / 1000.0);
+        }
+    });
+}
+
+fn play_tone(ctx: &web_sys::AudioContext, freq: f32, dur: f64) -> Result<(), JsValue> {
+    let osc = ctx.create_oscillator()?;
+    let gain = ctx.create_gain()?;
+    osc.set_type(web_sys::OscillatorType::Sine);
+    osc.frequency().set_value(freq);
+    let t = ctx.current_time();
+    let g = gain.gain();
+    g.set_value_at_time(0.0001, t)?;
+    g.exponential_ramp_to_value_at_time(0.3, t + 0.01)?;
+    g.exponential_ramp_to_value_at_time(0.0001, t + dur)?;
+    osc.connect_with_audio_node(&gain)?;
+    gain.connect_with_audio_node(&ctx.destination())?;
+    osc.start()?;
+    osc.stop_with_when(t + dur + 0.02)?;
+    Ok(())
+}

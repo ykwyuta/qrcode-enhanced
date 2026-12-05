@@ -26,4 +26,6 @@ features = [
   "Navigator", "File", "FileList", "Blob", "BlobPropertyBag", "FilePropertyBag", "Url",
   "Event", "EventTarget", "KeyboardEvent", "CssStyleDeclaration", "Location", "Performance",
   "VisibilityState",
+  "AudioContext", "BaseAudioContext", "OscillatorNode", "OscillatorType", "GainNode", "AudioNode",
+  "AudioParam", "AudioDestinationNode", "AudioScheduledSourceNode",
 ]

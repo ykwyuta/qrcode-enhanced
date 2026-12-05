@@ -33,6 +33,9 @@ struct State {
     stat_decode_ms: f64,
     last_other_toast: f64,
     flash_timer: i32,
+    /// 最後に表示した合図 (同じ表示の繰り返し更新を避ける)
+    banner_key: String,
+    sound_off: bool,
 }
 
 thread_local! {
@@ -59,7 +62,21 @@ pub fn init() {
         .map(|c| c.unchecked_into::<CanvasRenderingContext2d>());
     CTX.with(|c| *c.borrow_mut() = ctx);
 
-    on("cam-start", "click", |_| spawn_local(start_camera()));
+    on("cam-start", "click", |_| {
+        platform::unlock_audio();
+        spawn_local(start_camera());
+    });
+    on("sound-btn", "click", |_| {
+        let off = with(|s| {
+            s.sound_off = !s.sound_off;
+            s.sound_off
+        });
+        set_text("sound-btn", if off { "🔇 音: OFF" } else { "🔊 音: ON" });
+        if !off {
+            platform::unlock_audio();
+            platform::beep(880.0, 80.0);
+        }
+    });
     on("cam-stop", "click", |_| stop_camera());
     on("cam-switch", "click", |_| {
         with(|s| s.user_facing = !s.user_facing);
@@ -72,6 +89,7 @@ pub fn init() {
         dom::toast("受信状態をリセットしました", false);
     });
     on("again-btn", "click", |_| {
+        platform::unlock_audio();
         reset();
         spawn_local(start_camera());
     });
@@ -107,6 +125,8 @@ fn reset() {
     show("preview-img", false);
     show("preview-text", false);
     update_progress();
+    with(|s| s.banner_key.clear());
+    show_waiting_banner();
     update_status(
         if with(|s| s.scanning) {
             "QR コードを枠に入れてください"
@@ -175,6 +195,8 @@ async fn start_camera() {
     });
     let waiting = with(|s| s.receiver.total() == 0);
     update_status(if waiting { "QR コードを枠に入れてください" } else { "続きを読み取っています" }, None);
+    with(|s| s.banner_key.clear());
+    show_waiting_banner();
     request_frame();
 }
 
@@ -235,6 +257,8 @@ pub fn stop_camera() {
         video.set_src_object(None);
     }
     platform::release_wake_lock(wake);
+    with(|s| s.banner_key.clear());
+    show("scan-banner", false);
     show("cam-placeholder", true);
     show("cam-stop", false);
     show("cam-switch", false);
@@ -325,33 +349,77 @@ fn scan_tick() {
 
 fn handle(bytes: &[u8]) {
     let result = with(|s| s.receiver.push(bytes));
+    let (total, expected) = with(|s| (s.receiver.total(), s.receiver.expected()));
+    let last = total.saturating_sub(1);
     match result {
         Ok(PushOutcome::Started { .. }) => {
-            platform::vibrate(&[40]);
-            flash("hit");
+            accepted_feedback();
             update_progress();
             update_status("受信中…", None);
+            let what = with(|s| {
+                s.receiver
+                    .header()
+                    .map(|h| if mime::is_message(&h.mime) { "テキスト".to_string() } else { dom::escape_html(&h.name) })
+            })
+            .unwrap_or_default();
+            banner(
+                &format!("ok-0-{total}"),
+                &format!(
+                    "✅ #0 (情報) 受信 — {what}<br>送信側で「次へ」を押してください<small>次: #1 / {last}</small>"
+                ),
+                "ok",
+            );
         }
-        Ok(PushOutcome::Accepted { .. }) => {
-            flash("hit");
+        Ok(PushOutcome::Accepted { seq, .. }) => {
+            accepted_feedback();
             update_progress();
             update_status("受信中…", None);
+            banner(
+                &format!("ok-{seq}"),
+                &format!("✅ #{seq} 受信<br>送信側で「次へ」を押してください<small>次: #{} / {last}</small>", seq + 1),
+                "ok",
+            );
         }
         Ok(PushOutcome::Completed) => {
             platform::vibrate(&[60, 60, 120]);
+            if !with(|s| s.sound_off) {
+                platform::beep(988.0, 90.0);
+                dom::set_timeout(120, || platform::beep(1319.0, 160.0));
+            }
             update_progress();
+            show("scan-banner", false);
             complete();
         }
         Ok(PushOutcome::OutOfOrder { expected, got }) => {
             flash("miss");
-            let msg = if expected == 0 {
-                format!("先頭 (情報) の QR を待っています… (#{got} を検出)")
+            if expected == 0 {
+                update_status(&format!("先頭 (情報) の QR を待っています… (#{got} を検出)"), Some("warn"));
+                banner(
+                    &format!("w0-{got}"),
+                    &format!("⚠ #{got} が映っています<br>送信側で最初のコード #0 (情報) を表示してください"),
+                    "warn",
+                );
             } else {
-                format!("#{expected} を待っています… (#{got} を検出)")
-            };
-            update_status(&msg, Some("warn"));
+                update_status(&format!("#{expected} を待っています… (#{got} を検出)"), Some("warn"));
+                banner(
+                    &format!("wa-{expected}-{got}"),
+                    &format!("⚠ #{got} が映っています<br>送信側で「戻る」を押して #{expected} を表示してください"),
+                    "warn",
+                );
+            }
         }
-        Ok(PushOutcome::Duplicate { .. }) | Ok(PushOutcome::AlreadyComplete) => {}
+        Ok(PushOutcome::Duplicate { seq }) => {
+            // 直前に受理したコードがまだ映っているのは正常 (合図はそのまま)。
+            // それより前まで戻されている場合は進めるよう案内する。
+            if seq + 1 < expected {
+                banner(
+                    &format!("wb-{expected}-{seq}"),
+                    &format!("#{seq} は受信済みです<br>送信側で「次へ」を押して #{expected} を表示してください"),
+                    "warn",
+                );
+            }
+        }
+        Ok(PushOutcome::AlreadyComplete) => {}
         Ok(PushOutcome::OtherSession) => {
             let now = dom::now_ms();
             let show_it = with(|s| {
@@ -369,13 +437,59 @@ fn handle(bytes: &[u8]) {
             update_status("このアプリの QR コードではありません", Some("warn"));
         }
         Err(qrft_core::ReceiverError::Frame(_)) => {
-            // 読み取り誤り (CRC 不一致など) は次のフレームで回復するので静かに無視
+            // 読み取り誤り (CRC 不一致など) は次の読み取りで回復するので静かに無視
             flash("miss");
         }
         Err(e) => {
             dom::toast(&format!("受信に失敗しました: {e}。最初からやり直します"), true);
             update_progress();
+            with(|s| s.banner_key.clear());
+            show_waiting_banner();
         }
+    }
+}
+
+/// 1 枚受理したときの合図 (枠・振動・音)。送信側の人が「次へ」を押すきっかけになる。
+fn accepted_feedback() {
+    flash("hit");
+    platform::vibrate(&[35]);
+    if !with(|s| s.sound_off) {
+        platform::beep(1175.0, 110.0);
+    }
+}
+
+/// カメラ映像の上に大きく合図を表示する。`key` が前回と同じなら何もしない。
+fn banner(key: &str, html: &str, kind: &str) {
+    if with(|s| s.banner_key == key) {
+        return;
+    }
+    with(|s| s.banner_key = key.to_string());
+    let b: HtmlElement = el("scan-banner");
+    b.set_inner_html(html);
+    let cl = b.class_list();
+    let _ = cl.remove_3("ok", "warn", "pop");
+    if !kind.is_empty() {
+        let _ = cl.add_1(kind);
+    }
+    let _ = b.offset_width(); // アニメーションを再始動させる
+    let _ = cl.add_1("pop");
+    b.set_hidden(false);
+}
+
+/// まだ何も受け取っていない時 / 再開時の案内。
+fn show_waiting_banner() {
+    if !with(|s| s.scanning) {
+        return;
+    }
+    let (total, expected) = with(|s| (s.receiver.total(), s.receiver.expected()));
+    if total == 0 {
+        banner("wait0", "送信側で最初のコード #0 (情報) を<br>表示してください", "");
+    } else {
+        banner(
+            &format!("resume-{expected}"),
+            &format!("送信側で #{expected} を表示してください<small>{expected} / {total} 受信済み</small>"),
+            "",
+        );
     }
 }
 

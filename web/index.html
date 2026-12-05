@@ -83,8 +83,14 @@
             <option value="Q">Q (読み取り優先)</option>
           </select>
         </label>
-        <label><span>表示速度 <output id="opt-fps-out">6</output> 枚/秒</span>
-          <input type="range" id="opt-fps" min="1" max="20" value="6">
+        <label>QR の切り替え方
+          <select id="opt-advance">
+            <option value="manual" selected>手動 — 受信側の合図で「次へ」を押す (推奨)</option>
+            <option value="auto">自動 — 一定間隔で切り替える</option>
+          </select>
+        </label>
+        <label id="opt-fps-row" hidden><span>自動送りの速度 <output id="opt-fps-out">2</output> 枚/秒</span>
+          <input type="range" id="opt-fps" min="1" max="10" value="2">
         </label>
         <label class="check">
           <input type="checkbox" id="opt-shrink">
@@ -116,6 +122,8 @@
         </div>
       </div>
 
+      <div id="scan-banner" class="scan-banner" hidden></div>
+
       <div class="recv-status card">
         <div class="status-row">
           <span id="recv-status">待機中</span>
@@ -127,6 +135,7 @@
           <span id="recv-fps"></span>
         </div>
         <div class="recv-controls">
+          <button id="sound-btn" class="chip on-soft">🔊 音: ON</button>
           <button id="torch-btn" class="chip" hidden>🔦 ライト</button>
           <button id="cam-switch" class="chip" hidden>🔄 カメラ切替</button>
           <button id="recv-reset" class="chip">↺ やり直す</button>
@@ -162,16 +171,21 @@
     <div class="qr-wrap" id="qr-wrap">
       <canvas id="qr-canvas"></canvas>
     </div>
-    <div class="player-counter"><span id="player-index">1 / 1</span></div>
+    <div class="player-counter"><span id="player-index">#0</span></div>
     <div class="progress thin"><div id="player-bar"></div></div>
+    <p id="player-hint" class="player-hint"></p>
     <div class="player-controls">
-      <button id="pl-prev" class="chip">⏮</button>
-      <button id="pl-slower" class="chip">－</button>
-      <button id="pl-toggle" class="chip play">⏸</button>
-      <button id="pl-faster" class="chip">＋</button>
-      <button id="pl-next" class="chip">⏭</button>
+      <button id="pl-prev" class="chip">◀ 戻る</button>
+      <button id="pl-next" class="next-btn">次へ ▶</button>
     </div>
-    <div class="player-foot"><span id="player-fps"></span></div>
+    <div class="player-auto">
+      <button id="pl-auto" class="chip">⏯ 自動送り: OFF</button>
+      <span id="pl-speed" hidden>
+        <button id="pl-slower" class="chip">－</button>
+        <span id="player-fps"></span>
+        <button id="pl-faster" class="chip">＋</button>
+      </span>
+    </div>
   </div>
 
   <div id="toast" class="toast" hidden></div>

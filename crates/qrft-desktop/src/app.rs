@@ -52,6 +52,8 @@ pub struct App {
     idx: usize,
     shown_idx: Option<usize>,
     playing: bool,
+    /// 自動送りか (false = 手動: 受信側の合図を見て人が「次へ」を押す)
+    auto: bool,
     last_switch: Instant,
     qr_tex: Option<TextureHandle>,
     fullscreen: bool,
@@ -64,6 +66,8 @@ pub struct App {
     preview: Option<TextureHandle>,
     receiver: Receiver,
     status: (String, Color32),
+    /// カメラ映像の上に大きく出す合図 (例: 「✅ #3 受信 — 送信側で「次へ」」)
+    banner: (String, Color32),
     decode_ms: f32,
     flash: Option<(Color32, Instant)>,
     result: Option<Shown>,
@@ -80,7 +84,8 @@ impl App {
             text_dirty: None,
             chunk: DEFAULT_CHUNK_SIZE,
             ec: EcLevel::L,
-            fps: 6.0,
+            fps: 2.0,
+            auto: false,
             shrink: false,
             shrink_side: 1280,
             sender: None,
@@ -99,6 +104,7 @@ impl App {
             preview: None,
             receiver: Receiver::new(),
             status: ("カメラを開始してください".into(), Color32::GRAY),
+            banner: (String::new(), Color32::GRAY),
             decode_ms: 0.0,
             flash: None,
             result: None,
@@ -311,8 +317,19 @@ impl App {
                 changed |= ui.selectable_value(&mut self.ec, lv, label).changed();
             }
         });
-        ui.label("表示速度 (枚/秒)");
-        ui.add(egui::Slider::new(&mut self.fps, 1.0..=20.0).step_by(1.0));
+        ui.label("QR の切り替え方");
+        ui.horizontal(|ui| {
+            if ui.selectable_value(&mut self.auto, false, "手動 (推奨)").clicked() {
+                self.playing = false;
+            }
+            ui.selectable_value(&mut self.auto, true, "自動");
+        });
+        if self.auto {
+            ui.label("自動送りの速度 (枚/秒)");
+            ui.add(egui::Slider::new(&mut self.fps, 1.0..=10.0).step_by(1.0));
+        } else {
+            ui.label(RichText::new("受信側に「✅ 受信」と出たら「次へ」で切り替えます").small().weak());
+        }
 
         let is_img = !self.text_mode && self.loaded.as_ref().is_some_and(|l| is_shrinkable(&l.mime));
         if is_img {
@@ -333,70 +350,99 @@ impl App {
         }
 
         if let Some(s) = &self.sender {
+            let len = s.len();
             ui.separator();
             ui.label(&self.summary);
-            ui.label(format!("1 周 約 {:.0} 秒", (s.len() as f32 / self.fps).ceil()));
-            ui.add_space(6.0);
-            let label = if self.playing { "⏸ 一時停止" } else { "▶ 表示開始" };
-            if ui.add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(label).size(18.0))).clicked()
-            {
-                self.playing = !self.playing;
-                self.last_switch = Instant::now();
+            if self.auto {
+                ui.label(format!("1 周 約 {:.0} 秒", (len as f32 / self.fps).ceil()));
+                ui.add_space(6.0);
+                let label = if self.playing { "⏸ 一時停止" } else { "▶ 自動送り開始" };
+                if ui
+                    .add_sized([ui.available_width(), 40.0], egui::Button::new(RichText::new(label).size(18.0)))
+                    .clicked()
+                {
+                    self.playing = !self.playing;
+                    self.last_switch = Instant::now();
+                }
             }
             ui.horizontal(|ui| {
-                if ui.button("⏮ 前").clicked() {
-                    self.playing = false;
-                    self.idx = (self.idx + s.len() - 1) % s.len();
+                if ui.button("◀ 戻る").clicked() {
+                    self.step(-1);
                 }
-                if ui.button("次 ⏭").clicked() {
-                    self.playing = false;
-                    self.idx = (self.idx + 1) % s.len();
+                if ui.button("次へ ▶").clicked() {
+                    self.step(1);
                 }
                 if ui.button("⟲ 先頭").clicked() {
                     self.idx = 0;
+                    self.last_switch = Instant::now();
                 }
             });
             if ui.button(if self.fullscreen { "全画面を解除 (F11)" } else { "全画面 (F11)" }).clicked() {
                 self.fullscreen = !self.fullscreen;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
-            ui.label(RichText::new("Space: 再生/停止  ←→: 前後  ↑↓: 速度").small().weak());
+            let keys = if self.auto {
+                "Space: 再生/停止  ←→: 前後  ↑↓: 速度"
+            } else {
+                "Space / Enter / →: 次へ  ←: 戻る  QR クリック: 次へ"
+            };
+            ui.label(RichText::new(keys).small().weak());
         }
+    }
+
+    /// 前後のコードへ移動する (自動送り中は間隔をリセット)。
+    fn step(&mut self, d: i64) {
+        let Some(len) = self.sender.as_ref().map(|s| s.len() as i64) else { return };
+        self.idx = (self.idx as i64 + d).rem_euclid(len) as usize;
+        self.last_switch = Instant::now();
     }
 
     fn send_central(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let Some(len) = self.sender.as_ref().map(|s| s.len()) else {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("送信するファイルを選択してください").size(20.0).weak());
+                ui.label(RichText::new("送信するファイルを選択するか、テキストを入力してください").size(20.0).weak());
             });
             return;
         };
 
-        // キーボード操作
-        ui.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
-                self.playing = !self.playing;
-                self.last_switch = Instant::now();
+        // キーボード操作 (テキスト入力中は除く)
+        if !ctx.egui_wants_keyboard_input() {
+            let (next, prev, space, up, down) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowRight)
+                        || i.key_pressed(egui::Key::Enter)
+                        || i.key_pressed(egui::Key::PageDown),
+                    i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp),
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                )
+            });
+            if space {
+                if self.auto {
+                    self.playing = !self.playing;
+                    self.last_switch = Instant::now();
+                } else {
+                    self.step(1);
+                }
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                self.playing = false;
-                self.idx = (self.idx + 1) % len;
+            if next {
+                self.step(1);
             }
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                self.playing = false;
-                self.idx = (self.idx + len - 1) % len;
+            if prev {
+                self.step(-1);
             }
-            if i.key_pressed(egui::Key::ArrowUp) {
-                self.fps = (self.fps + 1.0).min(20.0);
+            if self.auto && up {
+                self.fps = (self.fps + 1.0).min(10.0);
             }
-            if i.key_pressed(egui::Key::ArrowDown) {
+            if self.auto && down {
                 self.fps = (self.fps - 1.0).max(1.0);
             }
-        });
+        }
 
         // 自動送り
-        if self.playing {
+        if self.auto && self.playing {
             let period = Duration::from_secs_f32(1.0 / self.fps.max(1.0));
             let el = self.last_switch.elapsed();
             if el >= period {
@@ -411,22 +457,67 @@ impl App {
 
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
-        let label_h = 56.0;
-        let side = (rect.width().min(rect.height() - label_h) - 16.0).max(64.0);
+        let footer_h = 150.0;
+        let side = (rect.width().min(rect.height() - footer_h) - 16.0).max(64.0);
+        let mut clicked_qr = false;
+        let mut next = false;
+        let mut prev = false;
         ui.vertical_centered(|ui| {
-            ui.add_space(((rect.height() - label_h - side) / 2.0).max(0.0));
+            ui.add_space(((rect.height() - footer_h - side) / 2.0).max(4.0));
             if let Some(tex) = &self.qr_tex {
                 let resp = ui.add(egui::Image::from_texture((tex.id(), Vec2::splat(side))).sense(egui::Sense::click()));
-                if resp.clicked() {
-                    self.playing = !self.playing;
-                    self.last_switch = Instant::now();
-                }
+                clicked_qr = resp.clicked();
             }
-            let label =
-                if self.idx == 0 { format!("情報 / {}", len - 1) } else { format!("{} / {}", self.idx, len - 1) };
+            let label = if self.idx == 0 {
+                format!("#0 (情報) / {}", len - 1)
+            } else {
+                format!("#{} / {}", self.idx, len - 1)
+            };
             ui.label(RichText::new(label).size(26.0).strong().color(Color32::BLACK));
             ui.add(egui::ProgressBar::new((self.idx + 1) as f32 / len as f32).desired_height(6.0));
+            let last = self.idx + 1 == len;
+            let hint = if self.auto {
+                if self.playing {
+                    "自動で切り替え中 — QR クリックで一時停止"
+                } else {
+                    "一時停止中 — QR クリックで再開"
+                }
+            } else if last {
+                "最後のコードです。受信側で完了を確認してください"
+            } else {
+                "受信側に「✅ 受信」と出たら「次へ」(または QR をクリック / Space)"
+            };
+            ui.label(RichText::new(hint).color(Color32::DARK_GRAY));
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                let next_w = (w * 0.45).clamp(160.0, 360.0);
+                let back_w = 110.0;
+                ui.add_space(((w - next_w - back_w - 8.0) / 2.0).max(0.0));
+                prev = ui.add_sized([back_w, 48.0], egui::Button::new(RichText::new("◀ 戻る").size(17.0))).clicked();
+                let next_label = if last { "最初に戻る ↺" } else { "次へ ▶" };
+                next = ui
+                    .add_sized(
+                        [next_w, 48.0],
+                        egui::Button::new(RichText::new(next_label).size(20.0).strong().color(Color32::WHITE))
+                            .fill(Color32::from_rgb(22, 163, 74)),
+                    )
+                    .clicked();
+            });
         });
+        if clicked_qr {
+            if self.auto {
+                self.playing = !self.playing;
+                self.last_switch = Instant::now();
+            } else {
+                self.step(1);
+            }
+        }
+        if next {
+            self.step(1);
+        }
+        if prev {
+            self.step(-1);
+        }
     }
 
     // =========================== 受信 ===========================
@@ -452,6 +543,7 @@ impl App {
         self.stop_camera();
         self.worker = Some(CameraWorker::start(idx, ctx.clone()));
         self.status = ("カメラを起動しています…".into(), Color32::GRAY);
+        self.set_waiting_banner();
     }
 
     fn stop_camera(&mut self) {
@@ -501,12 +593,22 @@ impl App {
     }
 
     fn handle_code(&mut self, bytes: &[u8], ctx: &egui::Context) {
-        let ok = Color32::from_rgb(34, 197, 94);
-        let warn = Color32::from_rgb(245, 158, 11);
-        match self.receiver.push(bytes) {
-            Ok(PushOutcome::Started { .. }) | Ok(PushOutcome::Accepted { .. }) => {
+        let ok = Color32::from_rgb(22, 163, 74);
+        let warn = Color32::from_rgb(217, 119, 6);
+        let result = self.receiver.push(bytes);
+        let last = self.receiver.total().saturating_sub(1);
+        let expected = self.receiver.expected();
+        match result {
+            Ok(PushOutcome::Started { .. }) => {
                 self.flash = Some((ok, Instant::now()));
                 self.status = ("受信中…".into(), ok);
+                self.banner = (format!("✅ #0 (情報) 受信 — 送信側で「次へ」を押してください (次: #1 / {last})"), ok);
+            }
+            Ok(PushOutcome::Accepted { seq, .. }) => {
+                self.flash = Some((ok, Instant::now()));
+                self.status = ("受信中…".into(), ok);
+                self.banner =
+                    (format!("✅ #{seq} 受信 — 送信側で「次へ」を押してください (次: #{} / {last})", seq + 1), ok);
             }
             Ok(PushOutcome::Completed) => {
                 self.stop_camera();
@@ -514,15 +616,27 @@ impl App {
                     self.show_result(file, ctx);
                 }
                 self.status = ("受信完了 — SHA-256 検証済み".into(), ok);
+                self.banner.0.clear();
             }
             Ok(PushOutcome::OutOfOrder { expected, got }) => {
                 self.flash = Some((warn, Instant::now()));
-                let s = if expected == 0 {
-                    format!("先頭 (情報) の QR を待っています… (#{got} を検出)")
+                let (s, b) = if expected == 0 {
+                    (
+                        format!("先頭 (情報) の QR を待っています… (#{got} を検出)"),
+                        format!("⚠ #{got} が映っています — 送信側で最初のコード #0 (情報) を表示してください"),
+                    )
                 } else {
-                    format!("#{expected} を待っています… (#{got} を検出)")
+                    (
+                        format!("#{expected} を待っています… (#{got} を検出)"),
+                        format!("⚠ #{got} が映っています — 送信側で「戻る」を押して #{expected} を表示してください"),
+                    )
                 };
                 self.status = (s, warn);
+                self.banner = (b, warn);
+            }
+            Ok(PushOutcome::Duplicate { seq }) if seq + 1 < expected => {
+                self.banner =
+                    (format!("#{seq} は受信済みです — 送信側で「次へ」を押して #{expected} を表示してください"), warn);
             }
             Ok(PushOutcome::OtherSession) => {
                 self.status = ("別のファイルの QR です (切り替えるには「やり直す」)".into(), warn);
@@ -532,8 +646,23 @@ impl App {
                 self.status = ("このアプリの QR コードではありません".into(), warn);
             }
             Err(ReceiverError::Frame(_)) => {}
-            Err(e) => self.notify(format!("受信に失敗しました: {e}。最初からやり直します"), true),
+            Err(e) => {
+                self.notify(format!("受信に失敗しました: {e}。最初からやり直します"), true);
+                self.set_waiting_banner();
+            }
         }
+    }
+
+    /// まだ何も受け取っていない時 / 再開時の案内。
+    fn set_waiting_banner(&mut self) {
+        let total = self.receiver.total();
+        let text = if total == 0 {
+            "送信側で最初のコード #0 (情報) を表示してください".to_string()
+        } else {
+            let e = self.receiver.expected();
+            format!("送信側で #{e} を表示してください ({e} / {total} 受信済み)")
+        };
+        self.banner = (text, Color32::from_rgb(30, 41, 59));
     }
 
     fn show_result(&mut self, file: ReceivedFile, ctx: &egui::Context) {
@@ -571,6 +700,7 @@ impl App {
         self.receiver.reset();
         self.result = None;
         self.status = ("QR コードをカメラに向けてください".into(), Color32::GRAY);
+        self.set_waiting_banner();
     }
 
     fn recv_side(&mut self, ui: &mut egui::Ui) {
@@ -650,7 +780,8 @@ impl App {
             });
             return;
         };
-        let avail = ui.available_size();
+        // 下に合図を出す分の高さを空けておく
+        let avail = ui.available_size() - Vec2::new(0.0, 90.0);
         let ts = tex.resolution_vec2();
         let scale = (avail.x / ts.x).min(avail.y / ts.y);
         let size = ts * scale;
@@ -661,6 +792,16 @@ impl App {
             {
                 ui.painter().rect_stroke(r.rect, 4.0, egui::Stroke::new(6.0, c), egui::StrokeKind::Inside);
                 ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            // 合図を映像のすぐ下に大きく表示 (QR を隠さないように重ねない)
+            if self.worker.is_some() && !self.banner.0.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::new().fill(self.banner.1).corner_radius(12.0).inner_margin(12.0).show(ui, |ui| {
+                    ui.set_width(size.x - 24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(&self.banner.0).size(22.0).strong().color(Color32::WHITE));
+                    });
+                });
             }
         });
     }
