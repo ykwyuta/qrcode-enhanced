@@ -8,13 +8,16 @@
 //!    [`Receiver::push`] に渡す。`Receiver` は **期待している連番のフレームしか受理しない**。
 //! 4. 全フレーム受理後、伸長し SHA-256 を検証してファイルを復元する。
 
+pub mod colorcode;
 pub mod frame;
 #[cfg(feature = "image")]
 pub mod image_opt;
 pub mod mime;
 pub mod qr;
 mod receiver;
+pub mod rs;
 mod sender;
+pub mod symbol;
 
 pub use frame::{Frame, FrameError, FrameKind, Header};
 pub use receiver::{PushOutcome, ReceivedFile, Receiver, ReceiverError};

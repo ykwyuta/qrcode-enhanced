@@ -2,7 +2,8 @@
 
 use crate::dom::{self, el, on, set_html, set_text, show};
 use crate::platform;
-use qrft_core::qr::{self, EcLevel, QrMatrix};
+use qrft_core::colorcode::{self, GRID_PRESETS, Palette};
+use qrft_core::symbol::{CodeKind, CodeSpec, Symbol};
 use qrft_core::{CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, Sender, SenderOptions, human_size, image_opt, mime};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,8 +14,6 @@ use web_sys::{
     CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlSelectElement, ImageData,
     KeyboardEvent,
 };
-
-const QUIET: usize = 4;
 
 struct Loaded {
     name: String,
@@ -31,8 +30,8 @@ struct State {
     /// テキスト入力の再構築を遅延させるタイマー
     text_timer: i32,
     sender: Option<Rc<Sender>>,
-    cache: Vec<Option<QrMatrix>>,
-    ec: Option<EcLevel>,
+    cache: Vec<Option<Symbol>>,
+    spec: Option<CodeSpec>,
     idx: usize,
     playing: bool,
     /// 自動送りか (false = 手動: 受信側の合図を見て人が「次へ」を押す)
@@ -64,6 +63,15 @@ pub fn init() {
         o.set_text_content(Some(&format!("{label} — {size} B/枚")));
         let _ = o.set_attribute("value", &size.to_string());
         if *size == DEFAULT_CHUNK_SIZE {
+            let _ = o.set_attribute("selected", "");
+        }
+        let _ = sel.append_child(&o);
+    }
+    let sel: HtmlSelectElement = el("opt-grid");
+    for (n, _) in GRID_PRESETS {
+        let o = dom::doc().create_element("option").unwrap();
+        let _ = o.set_attribute("value", &n.to_string());
+        if *n == colorcode::DEFAULT_GRID {
             let _ = o.set_attribute("selected", "");
         }
         let _ = sel.append_child(&o);
@@ -119,9 +127,13 @@ pub fn init() {
         });
     });
 
-    for id in ["opt-chunk", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
+    for id in ["opt-chunk", "opt-grid", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
         on(id, "change", |_| schedule_rebuild());
     }
+    on("opt-kind", "change", |_| {
+        update_kind_rows();
+        schedule_rebuild();
+    });
     on("opt-advance", "change", |_| {
         let v = el::<HtmlSelectElement>("opt-advance").value();
         set_auto(v == "auto");
@@ -132,6 +144,7 @@ pub fn init() {
         set_fps(fps);
     });
     update_shrink_row();
+    update_kind_rows();
 
     on("send-start", "click", |_| open_player());
     on("player-close", "click", |_| close_player());
@@ -300,13 +313,42 @@ fn schedule_rebuild() {
     spawn_local(rebuild());
 }
 
-fn selected_ec() -> EcLevel {
-    let sel: HtmlSelectElement = el("opt-ecc");
-    match sel.value().as_str() {
-        "M" => EcLevel::M,
-        "Q" => EcLevel::Q,
-        _ => EcLevel::L,
+fn selected_kind() -> CodeKind {
+    match el::<HtmlSelectElement>("opt-kind").value().as_str() {
+        "color4" => CodeKind::Color(Palette::Four),
+        "color8" => CodeKind::Color(Palette::Eight),
+        _ => CodeKind::Qr,
     }
+}
+
+fn update_kind_rows() {
+    let pal = match selected_kind() {
+        CodeKind::Color(p) => Some(p),
+        CodeKind::Qr => None,
+    };
+    show("opt-chunk-row", pal.is_none());
+    show("opt-grid-row", pal.is_some());
+    show("opt-color-note", pal.is_some());
+    // 細かさの選択肢に、色数に応じた容量を表示
+    if let Some(p) = pal {
+        let sel = el::<HtmlSelectElement>("opt-grid");
+        for (i, (n, label)) in GRID_PRESETS.iter().enumerate() {
+            if let Some(o) = sel.item(i as u32) {
+                let cap = colorcode::capacity(*n, colorcode::Ecc::Low, p);
+                o.set_text_content(Some(&format!("{label} — {n}×{n} / 最大 {cap} B/枚")));
+            }
+        }
+    }
+}
+
+fn selected_spec() -> CodeSpec {
+    let ecc = el::<HtmlSelectElement>("opt-ecc").value().parse().unwrap_or(0);
+    let kind = selected_kind();
+    let size = match kind {
+        CodeKind::Qr => el::<HtmlSelectElement>("opt-chunk").value().parse().unwrap_or(DEFAULT_CHUNK_SIZE),
+        CodeKind::Color(_) => el::<HtmlSelectElement>("opt-grid").value().parse().unwrap_or(colorcode::DEFAULT_GRID),
+    };
+    CodeSpec { kind, ecc, size }
 }
 
 async fn rebuild() {
@@ -330,8 +372,8 @@ async fn rebuild() {
     show("send-summary", true);
     dom::sleep(30).await; // 表示を更新させる
 
-    let chunk: usize = el::<HtmlSelectElement>("opt-chunk").value().parse().unwrap_or(DEFAULT_CHUNK_SIZE);
-    let ec = selected_ec();
+    let spec = selected_spec();
+    let chunk = spec.chunk_size();
     let shrink = el::<HtmlInputElement>("opt-shrink").checked() && is_shrinkable(&mime_s);
     let max_side: u32 = el::<HtmlSelectElement>("opt-shrink-size").value().parse().unwrap_or(1280);
 
@@ -370,7 +412,7 @@ async fn rebuild() {
     let frames = sender.len();
     // 実際に最も大きいフレームでバージョンを見積もる (短いテキストなら小さな QR になる)
     let max_frame = sender.frames().iter().map(Vec::len).max().unwrap_or(0);
-    let ver = qr::version_for(max_frame, ec).map(|v| format!("バージョン {v}")).unwrap_or_else(|| "容量超過".into());
+    let ver = spec.describe(max_frame);
     let packed = sender.header.packed_size;
     let compress_note = if sender.header.is_deflated() {
         format!("圧縮後 <b>{}</b>", human_size(packed))
@@ -378,10 +420,10 @@ async fn rebuild() {
         format!("<b>{}</b> (圧縮効果なし)", human_size(packed))
     };
     with(|s| {
-        s.summary_base = format!("{note}{compress_note} → QR <b>{frames}</b> 枚 ({ver})");
+        s.summary_base = format!("{note}{compress_note} → コード <b>{frames}</b> 枚 ({ver})");
         s.cache = vec![None; frames];
         s.sender = Some(Rc::new(sender));
-        s.ec = Some(ec);
+        s.spec = Some(spec);
         s.idx = 0;
     });
     render_summary();
@@ -534,13 +576,13 @@ fn update_player_ui() {
 
 /// 現在のフレームをキャンバスに描画する。
 fn draw() {
-    let Some((sender, idx, ec)) = with(|s| s.sender.clone().map(|x| (x, s.idx, s.ec.unwrap_or(EcLevel::L)))) else {
+    let Some((sender, idx, spec)) = with(|s| s.sender.clone().zip(s.spec).map(|(x, sp)| (x, s.idx, sp))) else {
         return;
     };
     let matrix = with(|s| s.cache.get(idx).cloned().flatten());
     let matrix = match matrix {
         Some(m) => m,
-        None => match qr::encode(sender.frame(idx), ec) {
+        None => match spec.encode(sender.frame(idx)) {
             Ok(m) => {
                 with(|s| {
                     if let Some(slot) = s.cache.get_mut(idx) {
@@ -550,7 +592,7 @@ fn draw() {
                 m
             }
             Err(e) => {
-                dom::toast(&format!("QR を生成できません: {e}"), true);
+                dom::toast(&format!("コードを生成できません: {e}"), true);
                 play(false);
                 return;
             }
@@ -560,9 +602,9 @@ fn draw() {
     let wrap: HtmlElement = el("qr-wrap");
     let dpr = dom::window().device_pixel_ratio().max(1.0);
     let avail = (wrap.client_width().min(wrap.client_height()) as f64 - 16.0).max(100.0) * dpr;
-    let modules = matrix.size_with_quiet(QUIET);
+    let modules = matrix.size_with_quiet();
     let scale = ((avail / modules as f64).floor() as usize).max(1);
-    let (n, rgba) = matrix.render_rgba(scale, QUIET);
+    let (n, rgba) = matrix.render_rgba(scale);
 
     let canvas: HtmlCanvasElement = el("qr-canvas");
     if canvas.width() != n as u32 {
