@@ -19,7 +19,7 @@ console_error_panic_hook = "0.1"
 version = "0.3"
 features = [
   "Window", "Document", "Element", "HtmlElement", "Node", "NodeList", "DomTokenList",
-  "HtmlInputElement", "HtmlSelectElement", "HtmlButtonElement", "HtmlCanvasElement",
+  "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "HtmlButtonElement", "HtmlCanvasElement",
   "HtmlVideoElement", "HtmlImageElement", "HtmlAnchorElement", "HtmlMediaElement",
   "CanvasRenderingContext2d", "ImageData",
   "MediaDevices", "MediaStream", "MediaStreamTrack", "MediaStreamConstraints",

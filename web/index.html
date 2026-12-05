@@ -32,13 +32,13 @@
         </button>
         <button id="go-send" class="big-btn">
           <span class="icon">📤</span>
-          <span><b>送る</b><small>ファイルを QR で表示する</small></span>
+          <span><b>送る</b><small>ファイルやテキストを QR で表示する</small></span>
         </button>
       </div>
       <details class="howto">
         <summary>使い方</summary>
         <ol>
-          <li>送信側で「送る」を選び、ファイル (画像・文書など) を選択して表示を開始します。</li>
+          <li>送信側で「送る」を選び、ファイル (画像・文書など) を選択するか、テキストを入力して表示を開始します。</li>
           <li>受信側で「受け取る」を選び、カメラを QR コードに向けます。</li>
           <li>QR は自動で切り替わります。受信側は<strong>番号順にしか受理しない</strong>ため、読み逃しても次の周回で自動的に補完されます。</li>
           <li>受信が完了すると SHA-256 で検証され、すぐに保存・共有できます。</li>
@@ -49,7 +49,22 @@
 
     <!-- 送信 -->
     <section id="view-send" class="view" hidden>
-      <div class="card">
+      <div class="seg" role="tablist">
+        <button id="src-file" class="seg-btn on" role="tab">📁 ファイル</button>
+        <button id="src-text" class="seg-btn" role="tab">✏️ テキスト</button>
+      </div>
+
+      <div class="card" id="src-text-card" hidden>
+        <textarea id="text-input" rows="7" placeholder="送信するテキストを入力 (メモ・URL・設定値など)"></textarea>
+        <div class="text-meta">
+          <span id="text-count">0 文字</span>
+          <span class="spacer"></span>
+          <button id="text-paste" class="chip">📋 貼り付け</button>
+          <button id="text-clear" class="chip">クリア</button>
+        </div>
+      </div>
+
+      <div class="card" id="src-file-card">
         <label class="file-btn">
           <input type="file" id="file-input">
           <span>📁 ファイルを選択</span>
@@ -120,13 +135,14 @@
       </div>
 
       <div id="result" class="card result" hidden>
-        <h2>✅ 受信完了</h2>
+        <h2 id="result-title">✅ 受信完了</h2>
         <div id="result-meta" class="result-meta"></div>
         <div id="preview" class="preview">
           <img id="preview-img" alt="プレビュー" hidden>
           <pre id="preview-text" hidden></pre>
         </div>
         <div class="result-buttons">
+          <button id="copy-btn" class="big-btn primary wide" hidden>📋 テキストをコピー</button>
           <button id="save-btn" class="big-btn primary wide">💾 保存する</button>
           <button id="share-btn" class="big-btn wide" hidden>↗ 共有 / 写真に保存</button>
           <button id="again-btn" class="big-btn wide">📷 続けて受信</button>

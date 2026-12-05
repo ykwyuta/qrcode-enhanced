@@ -136,3 +136,37 @@ fn ignore_rejection(p: JsValue) {
         cb.forget();
     }
 }
+
+/// クリップボードにテキストをコピーする。Clipboard API が使えない場合は execCommand で代替。
+pub async fn copy_text(text: &str) -> bool {
+    let nav: JsValue = window().navigator().into();
+    if let Some(cb) = get(&nav, "clipboard")
+        && let Ok(p) = call(&cb, "writeText", &[JsValue::from_str(text)])
+        && let Ok(p) = p.dyn_into::<js_sys::Promise>()
+        && JsFuture::from(p).await.is_ok()
+    {
+        return true;
+    }
+    // フォールバック: 一時的な textarea を選択してコピー
+    let d = doc();
+    let Ok(ta) = d.create_element("textarea") else { return false };
+    let ta: web_sys::HtmlTextAreaElement = ta.unchecked_into();
+    ta.set_value(text);
+    let _ = ta.set_attribute("readonly", "");
+    let _ = ta.style().set_property("position", "fixed");
+    let _ = ta.style().set_property("opacity", "0");
+    let _ = d.body().unwrap().append_child(&ta);
+    ta.select();
+    let ok =
+        call(&d.clone().into(), "execCommand", &[JsValue::from_str("copy")]).map(|v| v.is_truthy()).unwrap_or(false);
+    ta.remove();
+    ok
+}
+
+/// クリップボードのテキストを読み取る (ユーザー操作中のみ・要許可)。
+pub async fn read_clipboard_text() -> Option<String> {
+    let nav: JsValue = window().navigator().into();
+    let cb = get(&nav, "clipboard")?;
+    let p: js_sys::Promise = call(&cb, "readText", &[]).ok()?.dyn_into().ok()?;
+    JsFuture::from(p).await.ok()?.as_string()
+}

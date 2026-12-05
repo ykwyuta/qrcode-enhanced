@@ -35,3 +35,29 @@ pub fn is_previewable_image(mime: &str) -> bool {
 pub fn is_text(mime: &str) -> bool {
     mime.starts_with("text/") || mime == "application/json" || mime == "application/xml"
 }
+
+/// 入力したテキストを送る「メッセージ」の MIME。受信側はファイルではなくテキストとして表示する。
+pub const MESSAGE_MIME: &str = "text/plain; charset=utf-8; x-qrft=message";
+
+/// 入力テキスト (メッセージ) として送られたものか。
+pub fn is_message(mime: &str) -> bool {
+    mime == MESSAGE_MIME
+}
+
+/// メッセージ送信時のファイル名 (保存する場合に使う)。`stamp` は例えば "20261205-1030"。
+pub fn message_file_name(stamp: &str) -> String {
+    if stamp.is_empty() { "message.txt".into() } else { format!("message-{stamp}.txt") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_is_text() {
+        assert!(is_message(MESSAGE_MIME));
+        assert!(is_text(MESSAGE_MIME));
+        assert!(!is_message("text/plain"));
+        assert!(!is_previewable_image(MESSAGE_MIME));
+    }
+}

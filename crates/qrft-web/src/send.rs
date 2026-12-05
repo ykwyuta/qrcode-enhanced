@@ -1,4 +1,4 @@
-//! 送信モード: ファイルを選んで連続 QR コードを全画面表示する。
+//! 送信モード: ファイルを選ぶ、またはテキストを入力して、連続 QR コードを全画面表示する。
 
 use crate::dom::{self, el, on, set_html, set_text, show};
 use crate::platform;
@@ -26,6 +26,10 @@ struct Loaded {
 #[derive(Default)]
 struct State {
     loaded: Option<Loaded>,
+    /// テキスト入力モードか (false ならファイル)
+    text_mode: bool,
+    /// テキスト入力の再構築を遅延させるタイマー
+    text_timer: i32,
     sender: Option<Rc<Sender>>,
     cache: Vec<Option<QrMatrix>>,
     ec: Option<EcLevel>,
@@ -78,6 +82,39 @@ pub fn init() {
         if let Some(file) = input.files().and_then(|f| f.get(0)) {
             spawn_local(load_file(file));
         }
+    });
+
+    on("src-file", "click", |_| set_text_mode(false));
+    on("src-text", "click", |_| set_text_mode(true));
+    on("text-input", "input", |_| {
+        update_text_count();
+        // 入力のたびに圧縮し直さないよう少し待ってから再構築
+        let prev = with(|s| s.text_timer);
+        if prev != 0 {
+            dom::window().clear_timeout_with_handle(prev);
+        }
+        let id = dom::set_timeout(350, schedule_rebuild);
+        with(|s| s.text_timer = id);
+    });
+    on("text-clear", "click", |_| {
+        el::<web_sys::HtmlTextAreaElement>("text-input").set_value("");
+        update_text_count();
+        schedule_rebuild();
+    });
+    on("text-paste", "click", |_| {
+        spawn_local(async {
+            match platform::read_clipboard_text().await {
+                Some(t) if !t.is_empty() => {
+                    let ta: web_sys::HtmlTextAreaElement = el("text-input");
+                    let cur = ta.value();
+                    ta.set_value(&if cur.is_empty() { t } else { format!("{cur}{t}") });
+                    update_text_count();
+                    schedule_rebuild();
+                }
+                Some(_) => dom::toast("クリップボードが空です", false),
+                None => dom::toast("クリップボードを読み取れません。長押しで貼り付けてください", true),
+            }
+        });
     });
 
     for id in ["opt-chunk", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
@@ -186,12 +223,57 @@ async fn load_file(file: web_sys::File) {
     rebuild().await;
 }
 
+fn set_text_mode(on: bool) {
+    with(|s| s.text_mode = on);
+    let _ = el::<HtmlElement>("src-file").class_list().toggle_with_force("on", !on);
+    let _ = el::<HtmlElement>("src-text").class_list().toggle_with_force("on", on);
+    show("src-text-card", on);
+    show("src-file-card", !on);
+    if on {
+        let ta: HtmlElement = el("text-input");
+        let _ = ta.focus();
+    }
+    schedule_rebuild();
+}
+
+fn text_value() -> String {
+    el::<web_sys::HtmlTextAreaElement>("text-input").value()
+}
+
+fn update_text_count() {
+    let t = text_value();
+    set_text("text-count", &format!("{} 文字 · {}", t.chars().count(), human_size(t.len() as u64)));
+}
+
+/// 現在の送信元 (ファイル または 入力テキスト) を (名前, MIME, データ) で返す。
+fn current_source() -> Option<(String, String, Vec<u8>)> {
+    if with(|s| s.text_mode) {
+        let t = text_value();
+        if t.is_empty() {
+            return None;
+        }
+        let d = js_sys::Date::new_0();
+        let stamp = format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            d.get_full_year(),
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds()
+        );
+        Some((mime::message_file_name(&stamp), mime::MESSAGE_MIME.to_string(), t.into_bytes()))
+    } else {
+        with(|s| s.loaded.as_ref().map(|l| (l.name.clone(), l.mime.clone(), l.data.clone())))
+    }
+}
+
 fn is_shrinkable(mime: &str) -> bool {
     matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
 }
 
 fn update_shrink_row() {
-    let is_img = with(|s| s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
+    let is_img = with(|s| !s.text_mode && s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
     let shrink: HtmlInputElement = el("opt-shrink");
     let row: HtmlElement = el("opt-shrink");
     row.parent_element().unwrap().unchecked_into::<HtmlElement>().set_hidden(!is_img);
@@ -217,12 +299,17 @@ async fn rebuild() {
         s.generation += 1;
         s.generation
     });
-    let Some((name, mime_s, data)) =
-        with(|s| s.loaded.as_ref().map(|l| (l.name.clone(), l.mime.clone(), l.data.clone())))
-    else {
+    let start_btn: web_sys::HtmlButtonElement = el("send-start");
+    let Some((name, mime_s, data)) = current_source() else {
+        // 送るものが無い (テキスト未入力など)
+        with(|s| {
+            s.sender = None;
+            s.cache.clear();
+        });
+        start_btn.set_disabled(true);
+        show("send-summary", false);
         return;
     };
-    let start_btn: web_sys::HtmlButtonElement = el("send-start");
     start_btn.set_disabled(true);
     set_text("send-summary", "QR コードを準備しています…");
     show("send-summary", true);
@@ -266,9 +353,9 @@ async fn rebuild() {
     }
 
     let frames = sender.len();
-    let ver = qr::version_for(chunk + qrft_core::frame::FRAME_OVERHEAD, ec)
-        .map(|v| format!("バージョン {v}"))
-        .unwrap_or_else(|| "容量超過".into());
+    // 実際に最も大きいフレームでバージョンを見積もる (短いテキストなら小さな QR になる)
+    let max_frame = sender.frames().iter().map(Vec::len).max().unwrap_or(0);
+    let ver = qr::version_for(max_frame, ec).map(|v| format!("バージョン {v}")).unwrap_or_else(|| "容量超過".into());
     let packed = sender.header.packed_size;
     let compress_note = if sender.header.is_deflated() {
         format!("圧縮後 <b>{}</b>", human_size(packed))

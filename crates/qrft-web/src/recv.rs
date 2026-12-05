@@ -76,6 +76,19 @@ pub fn init() {
         spawn_local(start_camera());
     });
     on("save-btn", "click", |_| save());
+    on("copy-btn", "click", |_| {
+        let Some(text) = with(|s| s.receiver.file().map(|f| String::from_utf8_lossy(&f.data).into_owned())) else {
+            return;
+        };
+        spawn_local(async move {
+            if platform::copy_text(&text).await {
+                platform::vibrate(&[20]);
+                dom::toast("コピーしました", false);
+            } else {
+                dom::toast("コピーできませんでした。テキストを長押しして選択してください", true);
+            }
+        });
+    });
     on("share-btn", "click", |_| share());
 
     update_status("カメラを起動してください", None);
@@ -428,18 +441,28 @@ fn complete() {
     update_status("受信完了 — SHA-256 検証済み", None);
     show("scanner", false);
 
-    let blob_file = platform::make_file(&file.data, &file.name, &file.mime).ok();
+    let is_message = mime::is_message(&file.mime);
+    // 保存・共有用の MIME (メッセージ識別用のパラメータは外す)
+    let blob_mime = if is_message { "text/plain;charset=utf-8" } else { file.mime.as_str() };
+    let blob_file = platform::make_file(&file.data, &file.name, blob_mime).ok();
     let url = blob_file.as_ref().and_then(|f| web_sys::Url::create_object_url_with_blob(f).ok());
 
-    set_html(
-        "result-meta",
-        &format!(
-            "<b>{}</b><br>{} · {} · SHA-256 検証済み",
-            dom::escape_html(&file.name),
-            human_size(file.data.len() as u64),
-            dom::escape_html(&file.mime)
-        ),
-    );
+    if is_message {
+        let chars = String::from_utf8_lossy(&file.data).chars().count();
+        set_text("result-title", "💬 テキストを受信");
+        set_html("result-meta", &format!("{chars} 文字 · {} · SHA-256 検証済み", human_size(file.data.len() as u64)));
+    } else {
+        set_text("result-title", "✅ 受信完了");
+        set_html(
+            "result-meta",
+            &format!(
+                "<b>{}</b><br>{} · {} · SHA-256 検証済み",
+                dom::escape_html(&file.name),
+                human_size(file.data.len() as u64),
+                dom::escape_html(&file.mime)
+            ),
+        );
+    }
 
     let img: HtmlImageElement = el("preview-img");
     if mime::is_previewable_image(&file.mime) {
@@ -450,8 +473,12 @@ fn complete() {
     } else {
         img.set_hidden(true);
     }
+    let pre: HtmlElement = el("preview-text");
+    let _ = pre.class_list().toggle_with_force("message", is_message);
     if mime::is_text(&file.mime) {
-        let text = String::from_utf8_lossy(&file.data[..file.data.len().min(20_000)]).into_owned();
+        // メッセージは全文、テキストファイルは先頭のみ表示
+        let limit = if is_message { file.data.len() } else { file.data.len().min(20_000) };
+        let text = String::from_utf8_lossy(&file.data[..limit]).into_owned();
         set_text("preview-text", &text);
         show("preview-text", true);
     } else {
@@ -460,8 +487,13 @@ fn complete() {
 
     let can_share = blob_file.as_ref().is_some_and(platform::can_share_file);
     show("share-btn", can_share);
+    show("copy-btn", mime::is_text(&file.mime));
     let save: HtmlButtonElement = el("save-btn");
-    save.set_text_content(Some(if mime::is_previewable_image(&file.mime) && can_share {
+    // テキストはコピーが主操作、保存は副操作
+    let _ = save.class_list().toggle_with_force("primary", !mime::is_text(&file.mime));
+    save.set_text_content(Some(if is_message {
+        "💾 .txt ファイルとして保存"
+    } else if mime::is_previewable_image(&file.mime) && can_share {
         "💾 ファイルとして保存"
     } else {
         "💾 保存する"

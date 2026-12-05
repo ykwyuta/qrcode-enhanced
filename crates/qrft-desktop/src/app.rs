@@ -36,6 +36,11 @@ pub struct App {
 
     // ---- 送信 ----
     loaded: Option<Loaded>,
+    /// テキスト入力モード (false ならファイル)
+    text_mode: bool,
+    text: String,
+    /// テキスト変更後、再構築を待っている時刻 (入力中の連続再圧縮を避ける)
+    text_dirty: Option<Instant>,
     chunk: usize,
     ec: EcLevel,
     fps: f32,
@@ -70,6 +75,9 @@ impl App {
             mode: Mode::Send,
             message: None,
             loaded: None,
+            text_mode: false,
+            text: String::new(),
+            text_dirty: None,
             chunk: DEFAULT_CHUNK_SIZE,
             ec: EcLevel::L,
             fps: 6.0,
@@ -120,11 +128,41 @@ impl App {
             self.shrink = true;
         }
         self.loaded = Some(Loaded { name, mime: m, data });
+        self.text_mode = false;
         self.rebuild();
     }
 
+    /// 現在の送信元 (ファイル または 入力テキスト)。
+    fn source(&self) -> Option<Loaded> {
+        if self.text_mode {
+            if self.text.is_empty() {
+                return None;
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default();
+            Some(Loaded {
+                name: mime::message_file_name(&stamp),
+                mime: mime::MESSAGE_MIME.to_string(),
+                data: self.text.as_bytes().to_vec(),
+            })
+        } else {
+            self.loaded.as_ref().map(|l| Loaded { name: l.name.clone(), mime: l.mime.clone(), data: l.data.clone() })
+        }
+    }
+
     fn rebuild(&mut self) {
-        let Some(l) = &self.loaded else { return };
+        self.text_dirty = None;
+        let Some(l) = self.source() else {
+            self.sender = None;
+            self.matrices.clear();
+            self.playing = false;
+            self.qr_tex = None;
+            self.shown_idx = None;
+            return;
+        };
+        let l = &l;
         let mut note = String::new();
         let shrunk = if self.shrink && is_shrinkable(&l.mime) {
             let s = image_opt::shrink_image(&l.name, &l.data, self.shrink_side, 82);
@@ -150,9 +188,10 @@ impl App {
             ^ std::process::id().rotate_left(16)
             ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let sender = Sender::new(name, m, data, &SenderOptions { chunk_size: self.chunk, compress: true, nonce });
-        let ver = qr::version_for(self.chunk + qrft_core::frame::FRAME_OVERHEAD, self.ec)
-            .map(|v| format!("バージョン {v}"))
-            .unwrap_or_else(|| "容量超過".into());
+        // 実際に最も大きいフレームでバージョンを見積もる (短いテキストなら小さな QR になる)
+        let max_frame = sender.frames().iter().map(Vec::len).max().unwrap_or(0);
+        let ver =
+            qr::version_for(max_frame, self.ec).map(|v| format!("バージョン {v}")).unwrap_or_else(|| "容量超過".into());
         let packed = if sender.header.is_deflated() {
             format!("圧縮後 {}", human_size(sender.header.packed_size))
         } else {
@@ -197,23 +236,66 @@ impl App {
     fn send_side(&mut self, ui: &mut egui::Ui) {
         ui.heading("送信 (QR 表示)");
         ui.add_space(4.0);
-        if ui.add_sized([ui.available_width(), 36.0], egui::Button::new("📁 ファイルを選択…")).clicked()
-            && let Some(p) = rfd::FileDialog::new().set_title("送信するファイル").pick_file()
-        {
-            self.load_path(p);
-        }
-        ui.label(RichText::new("またはウィンドウにドラッグ＆ドロップ").small().weak());
-        ui.add_space(6.0);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |=
+                ui.selectable_value(&mut self.text_mode, false, RichText::new("📁 ファイル").size(15.0)).changed();
+            changed |= ui.selectable_value(&mut self.text_mode, true, RichText::new("✏ テキスト").size(15.0)).changed();
+        });
+        ui.add_space(4.0);
 
-        if let Some(l) = &self.loaded {
-            ui.group(|ui| {
-                ui.label(RichText::new(&l.name).strong());
-                ui.label(format!("{} · {}", human_size(l.data.len() as u64), l.mime));
+        if self.text_mode {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut self.text)
+                    .hint_text("送信するテキストを入力 (メモ・URL・設定値など)")
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                self.text_dirty = Some(Instant::now());
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} 文字 · {}",
+                        self.text.chars().count(),
+                        human_size(self.text.len() as u64)
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if ui.small_button("クリア").clicked() {
+                    self.text.clear();
+                    changed = true;
+                }
             });
+        } else {
+            if ui.add_sized([ui.available_width(), 36.0], egui::Button::new("📁 ファイルを選択…")).clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title("送信するファイル").pick_file()
+            {
+                self.load_path(p);
+            }
+            ui.label(RichText::new("またはウィンドウにドラッグ＆ドロップ").small().weak());
+            ui.add_space(6.0);
+
+            if let Some(l) = &self.loaded {
+                ui.group(|ui| {
+                    ui.label(RichText::new(&l.name).strong());
+                    ui.label(format!("{} · {}", human_size(l.data.len() as u64), l.mime));
+                });
+            }
+        }
+        // 入力が 0.35 秒止まったら再構築
+        if let Some(t) = self.text_dirty {
+            let wait = Duration::from_millis(350);
+            if t.elapsed() >= wait {
+                changed = true;
+            } else {
+                ui.ctx().request_repaint_after(wait - t.elapsed());
+            }
         }
         ui.separator();
 
-        let mut changed = false;
         ui.label("QR の大きさ (1 枚あたりのデータ量)");
         egui::ComboBox::from_id_salt("chunk")
             .width(ui.available_width())
@@ -232,7 +314,7 @@ impl App {
         ui.label("表示速度 (枚/秒)");
         ui.add(egui::Slider::new(&mut self.fps, 1.0..=20.0).step_by(1.0));
 
-        let is_img = self.loaded.as_ref().is_some_and(|l| is_shrinkable(&l.mime));
+        let is_img = !self.text_mode && self.loaded.as_ref().is_some_and(|l| is_shrinkable(&l.mime));
         if is_img {
             changed |= ui.checkbox(&mut self.shrink, "画像を縮小して送る (JPEG)").changed();
             if self.shrink {
@@ -465,8 +547,9 @@ impl App {
         } else {
             None
         };
-        let text = mime::is_text(&file.mime)
-            .then(|| String::from_utf8_lossy(&file.data[..file.data.len().min(20_000)]).into_owned());
+        // メッセージは全文、テキストファイルは先頭のみ表示
+        let limit = if mime::is_message(&file.mime) { file.data.len() } else { file.data.len().min(20_000) };
+        let text = mime::is_text(&file.mime).then(|| String::from_utf8_lossy(&file.data[..limit]).into_owned());
         self.result = Some(Shown { file, image, text, saved_to: None });
     }
 
@@ -586,16 +669,32 @@ impl App {
         let mut save = false;
         let mut again = false;
         let Some(r) = &self.result else { return };
+        let is_message = mime::is_message(&r.file.mime);
+        let mut copied = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("✅ 受信完了");
-            ui.label(RichText::new(&r.file.name).size(18.0).strong());
-            ui.label(format!("{} · {} · SHA-256 検証済み", human_size(r.file.data.len() as u64), r.file.mime));
+            if is_message {
+                ui.heading("💬 テキストを受信");
+                let chars = r.text.as_deref().map(|t| t.chars().count()).unwrap_or(0);
+                ui.label(format!("{chars} 文字 · {} · SHA-256 検証済み", human_size(r.file.data.len() as u64)));
+            } else {
+                ui.heading("✅ 受信完了");
+                ui.label(RichText::new(&r.file.name).size(18.0).strong());
+                ui.label(format!("{} · {} · SHA-256 検証済み", human_size(r.file.data.len() as u64), r.file.mime));
+            }
             if let Some(p) = &r.saved_to {
                 ui.label(RichText::new(format!("保存先: {}", p.display())).color(Color32::from_rgb(34, 197, 94)));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                save = ui.add(egui::Button::new(RichText::new("💾 名前を付けて保存…").size(18.0))).clicked();
+                if r.text.is_some()
+                    && ui.add(egui::Button::new(RichText::new("📋 テキストをコピー").size(18.0))).clicked()
+                {
+                    ui.ctx().copy_text(String::from_utf8_lossy(&r.file.data).into_owned());
+                    copied = true;
+                }
+                let save_label =
+                    if is_message { "💾 .txt として保存…" } else { "💾 名前を付けて保存…" };
+                save = ui.add(egui::Button::new(RichText::new(save_label).size(18.0))).clicked();
                 again = ui.add(egui::Button::new(RichText::new("📷 続けて受信").size(18.0))).clicked();
             });
             ui.add_space(8.0);
@@ -605,9 +704,14 @@ impl App {
                 ui.add(egui::Image::from_texture((tex.id(), ts * (w / ts.x))));
             }
             if let Some(t) = &r.text {
-                ui.add(egui::TextEdit::multiline(&mut t.as_str()).code_editor().desired_width(f32::INFINITY));
+                let mut view = t.as_str();
+                let edit = egui::TextEdit::multiline(&mut view).desired_width(f32::INFINITY);
+                ui.add(if is_message { edit.font(egui::TextStyle::Body) } else { edit.code_editor() });
             }
         });
+        if copied {
+            self.notify("クリップボードにコピーしました", false);
+        }
         if save {
             self.save_result();
         }
