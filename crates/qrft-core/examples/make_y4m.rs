@@ -3,8 +3,9 @@
 //!
 //!   cargo run -p qrft-core --example make_y4m -- <入力ファイル> <出力.y4m> [chunk] [繰り返し] [message]
 //!   第 5 引数に `message` を指定すると、入力をテキストメッセージとして送る。
-//!   chunk に `c64` のように書くと、グリッド 64 のカラーコードで出力する。
+//!   chunk に `c64` (4 色) / `c8-64` (8 色) のように書くと、グリッド 64 のカラーコードで出力する。
 
+use qrft_core::colorcode::Palette;
 use qrft_core::symbol::{CodeKind, CodeSpec};
 use qrft_core::{Sender, SenderOptions};
 use std::io::Write;
@@ -17,7 +18,15 @@ fn main() {
     }
     let data = std::fs::read(&args[1]).expect("read input");
     let spec = match args.get(3) {
-        Some(s) if s.starts_with('c') => CodeSpec { kind: CodeKind::Color, ecc: 1, size: s[1..].parse().unwrap() },
+        // c64 / c4-64 = 4 色, c8-64 = 8 色
+        Some(s) if s.starts_with('c') => {
+            let (pal, n) = match s.split_once('-') {
+                Some(("c8", n)) => (Palette::Eight, n),
+                Some((_, n)) => (Palette::Four, n),
+                None => (Palette::Four, &s[1..]),
+            };
+            CodeSpec { kind: CodeKind::Color(pal), ecc: 1, size: n.parse().unwrap() }
+        }
         s => CodeSpec {
             kind: CodeKind::Qr,
             ecc: 0,

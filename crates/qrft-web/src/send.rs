@@ -2,7 +2,7 @@
 
 use crate::dom::{self, el, on, set_html, set_text, show};
 use crate::platform;
-use qrft_core::colorcode::{self, GRID_PRESETS};
+use qrft_core::colorcode::{self, GRID_PRESETS, Palette};
 use qrft_core::symbol::{CodeKind, CodeSpec, Symbol};
 use qrft_core::{CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, Sender, SenderOptions, human_size, image_opt, mime};
 use std::cell::RefCell;
@@ -68,10 +68,8 @@ pub fn init() {
         let _ = sel.append_child(&o);
     }
     let sel: HtmlSelectElement = el("opt-grid");
-    for (n, label) in GRID_PRESETS {
+    for (n, _) in GRID_PRESETS {
         let o = dom::doc().create_element("option").unwrap();
-        let cap = colorcode::capacity(*n, colorcode::Ecc::Low);
-        o.set_text_content(Some(&format!("{label} — {n}×{n} / 最大 {cap} B/枚")));
         let _ = o.set_attribute("value", &n.to_string());
         if *n == colorcode::DEFAULT_GRID {
             let _ = o.set_attribute("selected", "");
@@ -316,14 +314,31 @@ fn schedule_rebuild() {
 }
 
 fn selected_kind() -> CodeKind {
-    if el::<HtmlSelectElement>("opt-kind").value() == "color" { CodeKind::Color } else { CodeKind::Qr }
+    match el::<HtmlSelectElement>("opt-kind").value().as_str() {
+        "color4" => CodeKind::Color(Palette::Four),
+        "color8" => CodeKind::Color(Palette::Eight),
+        _ => CodeKind::Qr,
+    }
 }
 
 fn update_kind_rows() {
-    let color = selected_kind() == CodeKind::Color;
-    show("opt-chunk-row", !color);
-    show("opt-grid-row", color);
-    show("opt-color-note", color);
+    let pal = match selected_kind() {
+        CodeKind::Color(p) => Some(p),
+        CodeKind::Qr => None,
+    };
+    show("opt-chunk-row", pal.is_none());
+    show("opt-grid-row", pal.is_some());
+    show("opt-color-note", pal.is_some());
+    // 細かさの選択肢に、色数に応じた容量を表示
+    if let Some(p) = pal {
+        let sel = el::<HtmlSelectElement>("opt-grid");
+        for (i, (n, label)) in GRID_PRESETS.iter().enumerate() {
+            if let Some(o) = sel.item(i as u32) {
+                let cap = colorcode::capacity(*n, colorcode::Ecc::Low, p);
+                o.set_text_content(Some(&format!("{label} — {n}×{n} / 最大 {cap} B/枚")));
+            }
+        }
+    }
 }
 
 fn selected_spec() -> CodeSpec {
@@ -331,7 +346,7 @@ fn selected_spec() -> CodeSpec {
     let kind = selected_kind();
     let size = match kind {
         CodeKind::Qr => el::<HtmlSelectElement>("opt-chunk").value().parse().unwrap_or(DEFAULT_CHUNK_SIZE),
-        CodeKind::Color => el::<HtmlSelectElement>("opt-grid").value().parse().unwrap_or(colorcode::DEFAULT_GRID),
+        CodeKind::Color(_) => el::<HtmlSelectElement>("opt-grid").value().parse().unwrap_or(colorcode::DEFAULT_GRID),
     };
     CodeSpec { kind, ecc, size }
 }

@@ -1,6 +1,6 @@
 //! QR コードと独自カラーコードを同じように扱うための共通層 (送信側の描画・受信側の読み取り)。
 
-use crate::colorcode::{self, ColorCode, Ecc, ImageView};
+use crate::colorcode::{self, ColorCode, Ecc, ImageView, Palette};
 use crate::frame::FRAME_OVERHEAD;
 use crate::qr::{self, EcLevel, QrMatrix};
 
@@ -9,8 +9,8 @@ use crate::qr::{self, EcLevel, QrMatrix};
 pub enum CodeKind {
     /// 標準 QR コード (白黒・互換性と堅牢性重視)
     Qr,
-    /// 独自カラーコード (8 色・高密度)
-    Color,
+    /// 独自カラーコード (4 色 = 2 ビット/セル, 8 色 = 3 ビット/セル)
+    Color(Palette),
 }
 
 /// 送信側の設定。
@@ -43,9 +43,10 @@ impl CodeSpec {
     pub fn chunk_size(&self) -> usize {
         match self.kind {
             CodeKind::Qr => self.size,
-            // ヘッダフレーム (ファイル名など) も入るよう少し余裕を残す必要はない: ヘッダは Sender 側で別に組まれ、
-            // 名前が長すぎる場合は encode がエラーを返す
-            CodeKind::Color => colorcode::capacity(self.size, self.color_ecc()).saturating_sub(FRAME_OVERHEAD).max(16),
+            // 名前が長すぎてヘッダフレームが入らない場合は encode がエラーを返す
+            CodeKind::Color(p) => {
+                colorcode::capacity(self.size, self.color_ecc(), p).saturating_sub(FRAME_OVERHEAD).max(16)
+            }
         }
     }
 
@@ -53,7 +54,7 @@ impl CodeSpec {
     pub fn encode(&self, frame: &[u8]) -> Result<Symbol, String> {
         match self.kind {
             CodeKind::Qr => qr::encode(frame, self.qr_ec()).map(Symbol::Qr),
-            CodeKind::Color => colorcode::encode(frame, self.size, self.color_ecc()).map(Symbol::Color),
+            CodeKind::Color(p) => colorcode::encode(frame, self.size, self.color_ecc(), p).map(Symbol::Color),
         }
     }
 
@@ -63,7 +64,7 @@ impl CodeSpec {
             CodeKind::Qr => qr::version_for(max_frame, self.qr_ec())
                 .map(|v| format!("QR バージョン {v}"))
                 .unwrap_or_else(|| "QR 容量超過".into()),
-            CodeKind::Color => format!("カラー {0}×{0} セル", self.size),
+            CodeKind::Color(p) => format!("{} 色カラー {1}×{1} セル", 1 << p.bits(), self.size),
         }
     }
 }
@@ -101,6 +102,9 @@ impl Symbol {
 #[derive(Debug, Default)]
 pub struct Scanner {
     prefer_color: bool,
+    last: Option<CodeKind>,
+    /// 直前に読めたカラーコードのグリッドサイズ (先に試す)
+    last_grid: Option<usize>,
 }
 
 /// QR を探すときの最大解像度 (rqrr は大きすぎる画像だと遅い)。
@@ -112,8 +116,8 @@ impl Scanner {
     }
 
     /// 直前に読めた種類。
-    pub fn last_kind(&self) -> CodeKind {
-        if self.prefer_color { CodeKind::Color } else { CodeKind::Qr }
+    pub fn last_kind(&self) -> Option<CodeKind> {
+        self.last
     }
 
     /// RGBA (stride = 4w) 画像から読み取ったフレーム列を返す。
@@ -130,9 +134,15 @@ impl Scanner {
         if w == 0 || h == 0 || px.len() < w * h * bpp {
             return Vec::new();
         }
-        let color = |px: &[u8]| -> Vec<Vec<u8>> {
+        let mut found_pal = None;
+        let mut color = |px: &[u8]| -> Vec<Vec<u8>> {
             let img = if bpp == 4 { ImageView::rgba(w, h, px) } else { ImageView::rgb(w, h, px) };
-            colorcode::decode(&img).map(|d| vec![d.data]).unwrap_or_default()
+            colorcode::decode_hinted(&img, self.last_grid)
+                .map(|d| {
+                    found_pal = Some((d.palette, d.n));
+                    vec![d.data]
+                })
+                .unwrap_or_default()
         };
         let qr = |px: &[u8]| -> Vec<Vec<u8>> {
             let luma = to_luma(w, h, px, bpp);
@@ -140,27 +150,24 @@ impl Scanner {
                 if bpp == 4 && w.max(h) <= QR_MAX_SIDE { (w, h, luma) } else { downscale(w, h, &luma, QR_MAX_SIDE) };
             qr::decode_luma(lw, lh, &l)
         };
-        if self.prefer_color {
+        let (r, is_color) = if self.prefer_color {
             let r = color(px);
-            if !r.is_empty() {
-                return r;
-            }
-            let r = qr(px);
-            if !r.is_empty() {
-                self.prefer_color = false;
-            }
-            r
+            if r.is_empty() { (qr(px), false) } else { (r, true) }
         } else {
             let r = qr(px);
-            if !r.is_empty() {
-                return r;
-            }
-            let r = color(px);
-            if !r.is_empty() {
-                self.prefer_color = true;
-            }
-            r
+            if r.is_empty() { (color(px), true) } else { (r, false) }
+        };
+        if !r.is_empty() {
+            self.prefer_color = is_color;
+            self.last = Some(match found_pal {
+                Some((p, n)) if is_color => {
+                    self.last_grid = Some(n);
+                    CodeKind::Color(p)
+                }
+                _ => CodeKind::Qr,
+            });
         }
+        r
     }
 }
 
@@ -217,12 +224,13 @@ mod tests {
             rx.push(&got[0]).unwrap();
         }
         assert_eq!(rx.file().unwrap().data, data);
-        assert_eq!(sc.last_kind(), spec.kind);
+        assert_eq!(sc.last_kind(), Some(spec.kind));
     }
 
     #[test]
     fn color_roundtrip() {
-        roundtrip(CodeSpec { kind: CodeKind::Color, ecc: 1, size: 64 });
+        roundtrip(CodeSpec { kind: CodeKind::Color(Palette::Eight), ecc: 1, size: 64 });
+        roundtrip(CodeSpec { kind: CodeKind::Color(Palette::Four), ecc: 1, size: 64 });
     }
 
     #[test]

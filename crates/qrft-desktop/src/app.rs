@@ -3,7 +3,7 @@
 use crate::camera::{CamMsg, CameraWorker, list_cameras};
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use nokhwa::utils::CameraIndex;
-use qrft_core::colorcode::{self, GRID_PRESETS};
+use qrft_core::colorcode::{self, GRID_PRESETS, Palette};
 use qrft_core::symbol::{CodeKind, CodeSpec, Symbol};
 use qrft_core::{
     CHUNK_PRESETS, DEFAULT_CHUNK_SIZE, PushOutcome, ReceivedFile, Receiver, ReceiverError, Sender, SenderOptions,
@@ -223,7 +223,7 @@ impl App {
     }
 
     fn spec(&self) -> CodeSpec {
-        let size = if self.kind == CodeKind::Color { self.grid } else { self.chunk };
+        let size = if matches!(self.kind, CodeKind::Color(_)) { self.grid } else { self.chunk };
         CodeSpec { kind: self.kind, ecc: self.ecc, size }
     }
 
@@ -323,9 +323,35 @@ impl App {
         ui.label("コードの種類");
         ui.horizontal(|ui| {
             changed |= ui.selectable_value(&mut self.kind, CodeKind::Qr, "QR (白黒・互換)").changed();
-            changed |= ui.selectable_value(&mut self.kind, CodeKind::Color, "カラー (8 色・高密度)").changed();
+            changed |= ui.selectable_value(&mut self.kind, CodeKind::Color(Palette::Four), "カラー 4 色").changed();
+            changed |= ui.selectable_value(&mut self.kind, CodeKind::Color(Palette::Eight), "カラー 8 色").changed();
         });
-        if self.kind == CodeKind::Qr {
+        ui.label(
+            RichText::new(match self.kind {
+                CodeKind::Qr => "白黒。どのカメラでも読みやすい",
+                CodeKind::Color(Palette::Four) => "QR の約 2 倍。色の崩れに強い",
+                CodeKind::Color(Palette::Eight) => "QR の約 3 倍。最高密度",
+            })
+            .small()
+            .weak(),
+        );
+        if let CodeKind::Color(pal) = self.kind {
+            ui.label("カラーコードの細かさ");
+            egui::ComboBox::from_id_salt("grid")
+                .width(ui.available_width())
+                .selected_text(format!("{0}×{0} セル", self.grid))
+                .show_ui(ui, |ui| {
+                    for (n, label) in GRID_PRESETS {
+                        let cap = colorcode::capacity(*n, colorcode::Ecc::Low, pal);
+                        changed |= ui
+                            .selectable_value(&mut self.grid, *n, format!("{label} — {n}×{n} / 最大 {cap} B/枚"))
+                            .changed();
+                    }
+                });
+            ui.label(
+                RichText::new("画面の明るさを最大にし、コード全体 (黒枠) を正面から映してください").small().weak(),
+            );
+        } else {
             ui.label("QR の大きさ (1 枚あたりのデータ量)");
             egui::ComboBox::from_id_salt("chunk")
                 .width(ui.available_width())
@@ -336,22 +362,6 @@ impl App {
                             ui.selectable_value(&mut self.chunk, *size, format!("{label} — {size} B/枚")).changed();
                     }
                 });
-        } else {
-            ui.label("カラーコードの細かさ");
-            egui::ComboBox::from_id_salt("grid")
-                .width(ui.available_width())
-                .selected_text(format!("{0}×{0} セル", self.grid))
-                .show_ui(ui, |ui| {
-                    for (n, label) in GRID_PRESETS {
-                        let cap = colorcode::capacity(*n, colorcode::Ecc::Low);
-                        changed |= ui
-                            .selectable_value(&mut self.grid, *n, format!("{label} — {n}×{n} / 最大 {cap} B/枚"))
-                            .changed();
-                    }
-                });
-            ui.label(
-                RichText::new("画面の明るさを最大にし、コード全体 (黒枠) を正面から映してください").small().weak(),
-            );
         }
         ui.label("誤り訂正レベル");
         ui.horizontal(|ui| {

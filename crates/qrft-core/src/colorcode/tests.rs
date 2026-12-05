@@ -221,8 +221,8 @@ fn shoot(code: &ColorCode, cam: Cam, seed: u64) -> Vec<u8> {
 }
 
 fn roundtrip(n: usize, ecc: Ecc, cam: Cam, seed: u64) -> Option<Decoded> {
-    let data = payload(capacity(n, ecc), seed);
-    let code = encode(&data, n, ecc).unwrap();
+    let data = payload(capacity(n, ecc, Palette::Eight), seed);
+    let code = encode(&data, n, ecc, Palette::Eight).unwrap();
     let img = shoot(&code, cam, seed);
     let d = decode(&ImageView::rgb(cam.size, cam.size, &img))?;
     assert_eq!(d.data, data, "decoded data mismatch");
@@ -232,11 +232,11 @@ fn roundtrip(n: usize, ecc: Ecc, cam: Cam, seed: u64) -> Option<Decoded> {
 #[test]
 fn capacity_is_much_larger_than_qr() {
     // 同じモジュール数の QR (バージョン 20 = 97 モジュール, L) は 858 バイト
-    let c = capacity(96, Ecc::Low);
+    let c = capacity(96, Ecc::Low, Palette::Eight);
     assert!(c > 858 * 2, "capacity {c}");
     for &n in GRID_SIZES {
         for ecc in [Ecc::Low, Ecc::Medium, Ecc::High] {
-            assert!(capacity(n, ecc) > 0);
+            assert!(capacity(n, ecc, Palette::Eight) > 0);
         }
     }
 }
@@ -244,8 +244,8 @@ fn capacity_is_much_larger_than_qr() {
 #[test]
 fn clean_image() {
     for &n in &[32usize, 64, 128] {
-        let data = payload(capacity(n, Ecc::Medium) / 2, n as u64);
-        let code = encode(&data, n, Ecc::Medium).unwrap();
+        let data = payload(capacity(n, Ecc::Medium, Palette::Eight) / 2, n as u64);
+        let code = encode(&data, n, Ecc::Medium, Palette::Eight).unwrap();
         let scale = 900 / code.size_with_quiet();
         let (side, rgba) = code.render_rgba(scale);
         // 余白の外に暗い背景を足す
@@ -270,7 +270,7 @@ fn rotations_and_mirror() {
     }
     // 鏡像 (インカメラ等)
     let data = payload(100, 5);
-    let code = encode(&data, 48, Ecc::Medium).unwrap();
+    let code = encode(&data, 48, Ecc::Medium, Palette::Eight).unwrap();
     let n = code.n;
     let mut mirrored = code.clone();
     for r in 0..n {
@@ -315,8 +315,13 @@ fn rejects_non_code_images() {
 #[test]
 #[ignore]
 fn stress() {
-    for &n in &[48usize, 64, 80, 96, 128] {
-        for ecc in [Ecc::Low, Ecc::Medium] {
+    let pals: Vec<Palette> = match std::env::var("PAL").as_deref() {
+        Ok("4") => vec![Palette::Four],
+        Ok("8") => vec![Palette::Eight],
+        _ => vec![Palette::Four, Palette::Eight],
+    };
+    for &n in &[48usize, 64, 80, 96, 112, 128] {
+        for (pal, ecc) in pals.iter().flat_map(|&p| [(p, Ecc::Low), (p, Ecc::Medium)]) {
             let mut ok = 0;
             let mut corrected = 0;
             let mut time = 0.0;
@@ -339,8 +344,8 @@ fn stress() {
                     barrel: r.range(0.0, 0.03),
                     crosstalk: r.range(0.05, 0.25),
                 };
-                let data = payload(capacity(n, ecc), t as u64);
-                let code = encode(&data, n, ecc).unwrap();
+                let data = payload(capacity(n, ecc, pal), t as u64);
+                let code = encode(&data, n, ecc, pal).unwrap();
                 let img = shoot(&code, cam, t as u64);
                 let t0 = std::time::Instant::now();
                 let d = decode(&ImageView::rgb(cam.size, cam.size, &img));
@@ -352,8 +357,8 @@ fn stress() {
                 }
             }
             println!(
-                "n={n:3} {ecc:?}: 容量 {:5} B  成功 {ok}/{trials}  平均訂正 {:.1} B  平均 {:.1} ms",
-                capacity(n, ecc),
+                "n={n:3} {pal:?} {ecc:?}: 容量 {:5} B  成功 {ok}/{trials}  平均訂正 {:.1} B  平均 {:.1} ms",
+                capacity(n, ecc, pal),
                 corrected as f32 / ok.max(1) as f32,
                 time / trials as f64
             );
@@ -411,8 +416,8 @@ fn diagnose_failures() {
                 barrel: r.range(0.0, 0.03),
                 crosstalk: r.range(0.05, 0.25),
             };
-            let data = payload(capacity(n, Ecc::Low), t as u64);
-            let code = encode(&data, n, Ecc::Low).unwrap();
+            let data = payload(capacity(n, Ecc::Low, Palette::Eight), t as u64);
+            let code = encode(&data, n, Ecc::Low, Palette::Eight).unwrap();
             let img = shoot(&code, cam, t as u64);
             let view = ImageView::rgb(cam.size, cam.size, &img);
             let ok = decode(&view).is_some();
@@ -426,7 +431,7 @@ fn diagnose_failures() {
             let lv = sample_levels(&view, &q, n).unwrap();
             let errs: Vec<usize> = ISI_ALPHAS
                 .iter()
-                .map(|&a| classify(&lv, n, a).iter().zip(&code.cells).filter(|(x, y)| x != y).count())
+                .map(|&a| classify(&lv, n, a, Palette::Eight).iter().zip(&code.cells).filter(|(x, y)| x != y).count())
                 .collect();
             println!(
                 "n={n} t={t}: ok={ok} セル誤り {:?} / {} module={:.1}px blur_r={} barrel={:.3} light={:.2},{:.2} noise={:.0} desat={:.2} xt={:.2}",
@@ -441,6 +446,47 @@ fn diagnose_failures() {
                 cam.desat,
                 cam.crosstalk
             );
+        }
+    }
+}
+
+/// 色が崩れる条件 (彩度低下・混色・色かぶり・ノイズ) での 4 色 / 8 色の比較
+/// (`cargo test --release -- --ignored --nocapture color_stress`)。
+#[test]
+#[ignore]
+fn color_stress() {
+    for &(desat, xt, noise) in &[(0.4f32, 0.25f32, 14.0f32), (0.55, 0.32, 20.0), (0.65, 0.38, 26.0), (0.75, 0.45, 32.0)]
+    {
+        for &n in &[64usize, 80] {
+            for pal in [Palette::Four, Palette::Eight] {
+                let (mut ok, trials) = (0, 12);
+                for t in 0..trials {
+                    let mut r = Rng(5000 + t as u64 * 17 + n as u64);
+                    let cam = Cam {
+                        size: 960,
+                        fill: r.range(0.7, 0.9),
+                        angle_deg: r.range(-10.0, 10.0),
+                        persp: r.range(0.0, 0.05),
+                        blur: true,
+                        light: (r.range(0.4, 1.0), r.range(0.4, 1.0)),
+                        cast: [r.range(0.6, 1.2), r.range(0.6, 1.2), r.range(0.6, 1.2)],
+                        desat,
+                        noise,
+                        defocus: (2, ((960.0 * 0.8 / (n + 10) as f32) * 0.2).round() as usize),
+                        chroma_sub: 2,
+                        barrel: 0.0,
+                        crosstalk: xt,
+                    };
+                    let data = payload(capacity(n, Ecc::Medium, pal), t as u64);
+                    let code = encode(&data, n, Ecc::Medium, pal).unwrap();
+                    let img = shoot(&code, cam, t as u64);
+                    if let Some(d) = decode(&ImageView::rgb(cam.size, cam.size, &img)) {
+                        assert_eq!(d.data, data);
+                        ok += 1;
+                    }
+                }
+                println!("desat {desat} 混色 {xt} ノイズ {noise}: n={n} {pal:?} 成功 {ok}/{trials}");
+            }
         }
     }
 }
