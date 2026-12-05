@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- QR File Transfer: QR の位置検出パターン 3 つ + カラーコードのセル -->
+  <rect width="512" height="512" rx="108" fill="#0f172a"/>
+  <g fill="#ffffff">
+    <path fill-rule="evenodd" d="M72 72h152v152H72zM100 100v96h96v-96z"/>
+    <rect x="124" y="124" width="48" height="48"/>
+    <path fill-rule="evenodd" d="M288 72h152v152H288zM316 100v96h96v-96z"/>
+    <rect x="340" y="124" width="48" height="48"/>
+    <path fill-rule="evenodd" d="M72 288h152v152H72zM100 316v96h96v-96z"/>
+    <rect x="124" y="340" width="48" height="48"/>
+  </g>
+  <!-- 右下: カラーコード (4 色 + 8 色パレット) -->
+  <rect x="288" y="288" width="72" height="72" rx="10" fill="#ef4444"/>
+  <rect x="368" y="288" width="72" height="72" rx="10" fill="#22d3ee"/>
+  <rect x="288" y="368" width="72" height="72" rx="10" fill="#facc15"/>
+  <rect x="368" y="368" width="72" height="72" rx="10" fill="#22c55e"/>
+</svg>
