@@ -83,10 +83,11 @@ cargo build -p qrft-desktop --release --target x86_64-pc-windows-gnu
 ### ビルド
 
 ```bash
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130 --locked   # Cargo.lock の wasm-bindgen と同じ版
 npm run build        # = scripts/build-web.sh → dist/
 ```
+
+Rust (rustup)・`wasm32-unknown-unknown` ターゲット・`wasm-bindgen-cli` (Cargo.lock と同じ版) が
+無い場合はスクリプトが自動で導入します (`wasm-bindgen` はビルド済みバイナリを `.tools/` に取得)。
 
 `wasm-opt` (binaryen) がインストールされていれば自動でサイズ最適化します。
 
@@ -97,6 +98,10 @@ npm install
 npx wrangler login
 npm run deploy       # ビルド後 wrangler deploy (dist/ を静的アセットとして公開)
 ```
+
+Cloudflare ダッシュボードの Git 連携 (Workers Builds) を使う場合は、
+ビルドコマンド `npm run build`、デプロイコマンド `npx wrangler deploy` を設定してください。
+ビルド環境に Rust が無くても上記の自動導入で動作します。
 
 ローカル確認は `npm run dev` (wrangler dev)。カメラは HTTPS か `localhost` でのみ動作します。
 `web/_headers` でキャッシュ・CSP・`Permissions-Policy: camera=(self)` を設定しています。
