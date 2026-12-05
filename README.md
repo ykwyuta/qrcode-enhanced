@@ -157,6 +157,7 @@ cargo build -p qrft-desktop --release --target x86_64-pc-windows-gnu
 - **受信**: カメラを選んで「カメラ開始」→ スマートフォンに表示した QR を映す。1 枚受理するごとに映像の下に
   「✅ #n 受信 — 送信側で「次へ」を押してください」と表示 → 完了後「名前を付けて保存」。
 - 日本語表示には Windows 標準のフォント (游ゴシック / メイリオ等) を使用します。
+- アイコンは `crates/qrft-desktop/assets/` (`icon.svg` が元データ。`icon.ico` を exe に埋め込み、`icon-256.png` をウィンドウに設定)。
 
 ## CLI 版 (Linux, 送信専用)
 

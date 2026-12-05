@@ -19,6 +19,7 @@ const CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
     ("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf", 0),
     ("/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf", 0),
+    ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
 ];
 
 pub fn install_japanese_font(ctx: &egui::Context) -> bool {
