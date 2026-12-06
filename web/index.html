@@ -105,9 +105,11 @@
         <label id="opt-fps-row" hidden><span>自動送りの速度 <output id="opt-fps-out">2</output> 枚/秒</span>
           <input type="range" id="opt-fps" min="1" max="10" value="2">
         </label>
-        <label class="check">
-          <input type="checkbox" id="opt-shrink">
-          <span>画像を縮小して送る (JPEG に再圧縮)</span>
+        <label id="opt-image-row" hidden>画像の送り方
+          <select id="opt-image">
+            <option value="raw" selected>そのまま送る (無変換)</option>
+            <option value="shrink">縮小して送る (JPEG・枚数が減る)</option>
+          </select>
         </label>
         <label id="opt-shrink-size-row">縮小後の長辺
           <select id="opt-shrink-size">
