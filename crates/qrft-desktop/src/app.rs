@@ -140,9 +140,6 @@ impl App {
 
     fn load_bytes(&mut self, name: String, data: Vec<u8>) {
         let m = mime::guess_mime(&name).to_string();
-        if is_shrinkable(&m) && data.len() > 1024 * 1024 {
-            self.shrink = true;
-        }
         self.loaded = Some(Loaded { name, mime: m, data });
         self.text_mode = false;
         self.rebuild();
@@ -194,6 +191,13 @@ impl App {
             };
             s
         } else {
+            if l.mime.starts_with("image/") && !self.text_mode {
+                note = if is_shrinkable(&l.mime) && l.data.len() > 1024 * 1024 {
+                    "画像をそのまま (無変換で) 送ります。枚数を減らすには「縮小して送る」を選んでください\n".into()
+                } else {
+                    "画像をそのまま (無変換で) 送ります\n".into()
+                };
+            }
             None
         };
         let (name, m, data) = match &shrunk {
@@ -385,7 +389,11 @@ impl App {
 
         let is_img = !self.text_mode && self.loaded.as_ref().is_some_and(|l| is_shrinkable(&l.mime));
         if is_img {
-            changed |= ui.checkbox(&mut self.shrink, "画像を縮小して送る (JPEG)").changed();
+            ui.label("画像の送り方");
+            ui.horizontal(|ui| {
+                changed |= ui.selectable_value(&mut self.shrink, false, "そのまま (無変換)").changed();
+                changed |= ui.selectable_value(&mut self.shrink, true, "縮小して送る (JPEG)").changed();
+            });
             if self.shrink {
                 egui::ComboBox::from_id_salt("shrink").selected_text(format!("長辺 {} px", self.shrink_side)).show_ui(
                     ui,

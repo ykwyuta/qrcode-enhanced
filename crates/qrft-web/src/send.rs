@@ -127,7 +127,7 @@ pub fn init() {
         });
     });
 
-    for id in ["opt-chunk", "opt-grid", "opt-ecc", "opt-shrink", "opt-shrink-size"] {
+    for id in ["opt-chunk", "opt-grid", "opt-ecc", "opt-image", "opt-shrink-size"] {
         on(id, "change", |_| schedule_rebuild());
     }
     on("opt-kind", "change", |_| {
@@ -240,12 +240,6 @@ async fn load_file(file: web_sys::File) {
     set_html("file-info", &info);
     show("file-info", true);
 
-    // 大きな写真は縮小を既定で ON にする
-    let shrink: HtmlInputElement = el("opt-shrink");
-    if is_shrinkable(&mime_s) && data.len() > 1024 * 1024 {
-        shrink.set_checked(true);
-    }
-
     with(|s| s.loaded = Some(Loaded { name, mime: mime_s, data, preview_url }));
     update_shrink_row();
     rebuild().await;
@@ -300,12 +294,15 @@ fn is_shrinkable(mime: &str) -> bool {
     matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
 }
 
+/// 「縮小して送る」が選ばれているか (既定は「そのまま送る」= 無変換)。
+fn shrink_selected() -> bool {
+    el::<HtmlSelectElement>("opt-image").value() == "shrink"
+}
+
 fn update_shrink_row() {
     let is_img = with(|s| !s.text_mode && s.loaded.as_ref().map(|l| is_shrinkable(&l.mime)).unwrap_or(false));
-    let shrink: HtmlInputElement = el("opt-shrink");
-    let row: HtmlElement = el("opt-shrink");
-    row.parent_element().unwrap().unchecked_into::<HtmlElement>().set_hidden(!is_img);
-    show("opt-shrink-size-row", is_img && shrink.checked());
+    show("opt-image-row", is_img);
+    show("opt-shrink-size-row", is_img && shrink_selected());
 }
 
 fn schedule_rebuild() {
@@ -374,7 +371,7 @@ async fn rebuild() {
 
     let spec = selected_spec();
     let chunk = spec.chunk_size();
-    let shrink = el::<HtmlInputElement>("opt-shrink").checked() && is_shrinkable(&mime_s);
+    let shrink = shrink_selected() && is_shrinkable(&mime_s);
     let max_side: u32 = el::<HtmlSelectElement>("opt-shrink-size").value().parse().unwrap_or(1280);
 
     let mut note = String::new();
@@ -396,6 +393,13 @@ async fn rebuild() {
             }
         }
     } else {
+        if mime_s.starts_with("image/") && !with(|s| s.text_mode) {
+            note = if is_shrinkable(&mime_s) && data.len() > 1024 * 1024 {
+                "画像をそのまま (無変換で) 送ります。枚数を減らすには「縮小して送る」を選んでください<br>".into()
+            } else {
+                "画像をそのまま (無変換で) 送ります<br>".into()
+            };
+        }
         (name, mime_s, data)
     };
 
